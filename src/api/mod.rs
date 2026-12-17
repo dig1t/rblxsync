@@ -446,15 +446,9 @@ impl RobloxClient {
     }
 
     // --- Badges ---
-    // Note: Badges API is on badges.roblox.com for v1? The user query says:
-    // https://badges.roblox.com/v1/universes/{universeId}/badges
-    // Actually, Open Cloud might be apis.roblox.com now?
-    // User query explicitly says: https://badges.roblox.com/v1/universes/{universeId}/badges
-    // Wait, the new Open Cloud APIs for badges are usually apis.roblox.com/badges/v1...
-    // Checking references... User provided: "New Monetization APIs (Dec 2025)..."
-    // But for Badges, they listed: https://badges.roblox.com/v1/universes/{universeId}/badges
-    // I will use the URL provided by the user.
 
+    /// Every enabled badge of a universe. Public endpoint: a key without the
+    /// badge scope would get a 403 where no key at all gets the list.
     pub async fn list_badges(
         &self,
         universe_id: u64,
@@ -468,7 +462,7 @@ impl RobloxClient {
         let mut all_data = Vec::new();
         let mut cursor = cursor;
         loop {
-            let mut req = self.request(Method::GET, &url).query(&[("limit", "100")]);
+            let mut req = self.client.get(&url).query(&[("limit", "100")]);
             if let Some(c) = &cursor {
                 req = req.query(&[("cursor", c)]);
             }
@@ -989,6 +983,10 @@ mod tests {
 
         let result = client(&server).list_badges(1, None).await.unwrap();
         assert_eq!(result.data.len(), 3);
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|r| !r.headers.contains_key("x-api-key")));
     }
 
     #[tokio::test]

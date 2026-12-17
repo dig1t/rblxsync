@@ -1,6 +1,7 @@
 # Experience thumbnails
 
-Status: home page done and verified live. Game page refused at `validate`:
+Status: home page done and verified live. Game page synced since 0.4.0 through the
+root place's `previews` in the Assets API; before that refused at `validate`:
 the endpoints below are Roblox's localization API, which manages translated
 sets and refuses the source language (error 26), so the set every player
 sees can't be changed with an API key. See `2026-10-04-live-verification.md`.

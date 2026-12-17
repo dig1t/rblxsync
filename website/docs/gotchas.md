@@ -33,17 +33,17 @@ Roblox refuses place updates during a Team Create session. rblxsync only sends a
 
 rblxsync reads it and ignores it. Game pass `is_for_sale` does work, and a new pass with a price goes on sale unless you set `is_for_sale: false`.
 
-## rblxsync only deletes thumbnails it uploaded
+## rblxsync only takes down thumbnails it uploaded
 
-Delete the others in the Creator Hub if you don't want them. Leaving out the `thumbnails` section entirely leaves your thumbnails alone.
+Delete the others in the Creator Hub if you don't want them. On the game page they stay after yours, videos included, and count toward the 10 it can hold. Leaving out the `thumbnails` section entirely leaves your thumbnails alone.
 
-## The images at the top of your game's page aren't synced
+## A place can't be deleted
 
-Roblox only lets an API key change translated copies of them (one set per language), never the set everyone sees, so upload those in the Creator Hub. A `thumbnails.game_page` in your config fails `validate`.
+Roblox has no way to delete one, so rblxsync only creates a place whose entry says `create: true`. If it couldn't write the new ID into your config, it stops before creating anything.
 
-## Home page thumbnails use an experimental API
+## Home page thumbnails and creating places use experimental APIs
 
-Roblox marks the thumbnail personalization API experimental. If Roblox changes it, `home_page` can break before the rest of rblxsync does.
+Roblox marks both experimental. If Roblox changes one, that part can break before the rest of rblxsync does.
 
 ## Run rblxsync from your project's root
 

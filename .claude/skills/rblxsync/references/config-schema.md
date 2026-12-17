@@ -29,6 +29,7 @@ with the pass or product itself.
 | `id` | number (u64) | **Yes** | Universe ID (NOT a place ID). |
 | `name` | string | No | Experience name. Set on the root place. |
 | `description` | string | No | Experience description. Set on the root place. |
+| `icon` | string | No | Experience icon: a square image relative to `assets_dir`. Uploaded when its SHA-256 changes, and set again if someone changes it in the Creator Hub. |
 | `playable_devices` | list of string | No | Allowed: `computer`, `phone`, `tablet`, `console`, `vr`. Listed devices are turned on, unlisted off. An unknown name or an empty list fails validation. |
 | `max_players` | number (u32) | No | The root place's server size. |
 | `private_server_cost` | special | No | See table below. |
@@ -94,17 +95,20 @@ before syncing new badges, and before ever passing `--allow-paid-badges`.
 
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
-| `place_id` | number (u64) | No | – | The place in the top-level universe. A place needs this or `ids`. |
+| `place_id` | number (u64) | No | – | The place in the top-level universe. A place needs this, `ids`, or `create: true`. |
 | `ids` | map of env name to id | No | – | The same place in each environment. |
 | `name` | string | No | – | Place name. **Synced** (API key). |
 | `description` | string | No | – | Place description. **Synced** (API key). |
 | `server_size` | number (u32) | No | – | Max players per server. **Synced** (API key). |
 | `file_path` | string | No | – | Path to a `.rbxl` / `.rbxlx` file. Required with `publish: true`. |
 | `publish` | boolean | No | `false` | Only `publish: true` places are published by `rblxsync publish`. |
+| `create` | boolean | No | `false` | Lets `run` add the place (a Baseplate copy) to a universe it has no id in. Needs `name`, unique among `create` entries. A place of that name no other entry lists is taken over instead. |
 
 `run` reads each place and PATCHes only the fields that differ (Roblox answers
-409 while the place is open in Team Create). Places can't be created, so one
-with no id in the universe being synced is skipped. The root place's name,
+409 while the place is open in Team Create). One with no id in the
+universe being synced is skipped unless it has `create: true`. Roblox can't
+delete a place, so `run` stops first if it couldn't write the new id into the
+entry (block style, name used once). The root place's name,
 description, and server size ARE the experience's: set each under `universe:`
 (`name`, `description`, `max_players`) or on the root place, never both;
 preflight stops the run if both are set.
@@ -140,20 +144,19 @@ environments:
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
+| `game_page` | list | No | The images at the top of the game's page, in order. At most 10, counting images and videos already there that rblxsync didn't upload. |
 | `home_page` | list | No | Home page tiles. At most 5. Two or more turn on thumbnail personalization. |
-
-`game_page` fails `validate`: the game page endpoints an API key reaches are
-Roblox's localization API, which only manages translated sets and refuses the
-experience's source language, whose set is the one everyone sees.
 
 Each entry:
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `image` | string | **Yes** | File relative to `assets_dir` (`.png`, `.jpg`, `.gif`, `.tga`, `.bmp`). Re-uploaded only when its SHA-256 changes. |
+| `alt_text` | string | No | `game_page` only. Left out, what the Creator Hub has stays. |
 
-- A changed file or a removed entry deletes the upload rblxsync made for it.
-  Thumbnails rblxsync didn't upload are never deleted.
+- A changed file or a removed entry takes down the upload rblxsync made for it.
+  Thumbnails rblxsync didn't upload are never removed; on the game page they stay
+  after the configured ones.
 - `home_page` updates the active personalization in place (statistics kept), or
   creates one when none is running.
 - A missing or empty list leaves that set alone on Roblox.
@@ -162,7 +165,7 @@ Each entry:
 
 Runs with no API key and no network. It confirms the file exists, parses it, and
 **rejects case-insensitive duplicate names** within game passes, products, or
-badges, any `game_page` thumbnails, more than 5 `home_page` thumbnails, and
+badges, more than 10 `game_page` or 5 `home_page` thumbnails, and
 `alt_text` on a `home_page` thumbnail. It also checks every environment (own `universe.id`, no
 entry lists, and the config as that environment resolves), that every `ids` key is an environment, and that places have an id
 and a `file_path` when `publish: true`. Always validate before a real sync.

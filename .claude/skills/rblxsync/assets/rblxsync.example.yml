@@ -18,6 +18,7 @@ universe:
   # Genre is not synced: set it in the Creator Hub (changeable once every 3 months).
   name: "My Awesome Game"                        # root place's name
   description: "Updated via rblxsync!"           # root place's description
+  icon: "game_icon.png"                          # square image in assets_dir; omit to leave the icon alone
   playable_devices: ["computer", "phone", "tablet"]  # computer | phone | tablet | console | vr
   max_players: 50                                # root place's server size
   private_server_cost: "disabled"               # "disabled" | 0 (free) | 100 (Robux)
@@ -49,9 +50,11 @@ places:
     file_path: "places/start_place.rbxl"
     publish: true                   # only published by `rblxsync publish` when true
   - place_id: 1234567891
-    ids: { dev: 1234567892 }        # the same place in environments.dev (places can't be created; add by hand)
+    ids: { dev: 1234567892 }        # the same place in environments.dev (`create: true` lets `run` add it)
     name: "Arena"                   # synced (API key); the ROOT place's name is the experience's: set it in universe: instead
     server_size: 12                 # max players per server; synced
+  - name: "Boss Room"
+    create: true                    # no id yet: `run` creates the place (it can never be deleted) and writes the id here
 
 # Other copies of the game (dev, staging). `rblxsync <cmd> --env dev` uses the
 # top level with this laid over it; null clears an inherited field. Entries are
@@ -65,8 +68,10 @@ environments:
     name_prefix: "[dev] "           # prefixes the experience + place names in this copy, never item names
 
 # A missing or empty list leaves that set alone on Roblox.
-# game_page isn't supported: an API key can only change translated game page sets.
 thumbnails:
+  game_page:                        # top of the game's page, in order: up to 10, counting ones rblxsync didn't upload
+    - image: "thumbnails/lobby.png"
+      alt_text: "Players waiting in the lobby"  # optional, game_page only
   home_page:                        # home page tiles: up to 5; 2+ turn on personalization (no alt_text)
     - image: "thumbnails/home_a.png" # relative to assets_dir; re-uploaded only when the file changes
     - image: "thumbnails/home_b.png"
