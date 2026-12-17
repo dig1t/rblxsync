@@ -25,7 +25,10 @@ pub struct SyncState {
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq)]
 pub struct ThumbnailsState {
-    /// Game page uploads, in config order; ids are media asset ids
+    /// The experience icon's upload; the id is an image asset id
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<ThumbnailState<u64>>,
+    /// Game page uploads, in config order; ids are image asset ids
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub game_page: Vec<ThumbnailState<u64>>,
     /// Home page uploads, in config order; ids are homepage thumbnail ids
@@ -35,7 +38,7 @@ pub struct ThumbnailsState {
 
 impl ThumbnailsState {
     pub fn is_empty(&self) -> bool {
-        self.game_page.is_empty() && self.home_page.is_empty()
+        *self == Self::default()
     }
 }
 

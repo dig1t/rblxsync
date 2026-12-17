@@ -163,6 +163,9 @@ pub struct UniverseConfig {
     pub id: u64,
     pub name: Option<String>,
     pub description: Option<String>,
+    /// Square image file for the experience icon, relative to `assets_dir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// Ignored: Roblox lets a genre change only once every 3 months, so it's
     /// set in the Creator Hub. Parsed only so `validate` can warn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,6 +246,10 @@ pub struct PlaceConfig {
     pub file_path: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub publish: bool,
+    /// Lets `run` add this place to a universe it has no id in. Opt-in, since
+    /// Roblox can't delete a place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create: bool,
 }
 
 impl PlaceConfig {

@@ -1,6 +1,6 @@
-//! Experience thumbnails: the game page carousel (the legacy
-//! game-internationalization endpoints, one set per language) and the home
-//! page tiles (the thumbnail personalization API).
+//! Experience images: the icon and the game page carousel (the root place's
+//! `icon` and `previews` in the Assets API) and the home page tiles (the
+//! thumbnail personalization API).
 
 use super::{send_with_retry, truncate_body, RobloxClient};
 use anyhow::{anyhow, Context, Result};
@@ -8,14 +8,26 @@ use reqwest::multipart::{Form, Part};
 use reqwest::{Method, RequestBuilder};
 use serde_json::{json, Value};
 
-/// A thumbnail on the game page.
+/// A thumbnail (image or video) on the game page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GamePageThumbnail {
-    /// Media asset id.
     pub id: u64,
+    /// Empty when it has none.
     pub alt_text: String,
-    /// Moderation state: `Approved`, `PendingReview`, `Rejected`, ...
-    pub state: String,
+}
+
+/// The images the Assets API keeps on a place.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlaceImages {
+    /// Image asset id of the icon, if one was ever set.
+    pub icon: Option<u64>,
+    /// The game page thumbnails, in display order.
+    pub previews: Vec<GamePageThumbnail>,
+}
+
+/// The id in an asset path: `assets/123` or `assets/123/versions/1`.
+fn asset_id(path: &str) -> Option<u64> {
+    path.strip_prefix("assets/")?.split('/').next()?.parse().ok()
 }
 
 /// A home page thumbnail.
@@ -99,124 +111,141 @@ impl RobloxClient {
         serde_json::from_str(&text).with_context(|| format!("Failed to parse response: {}", text))
     }
 
-    // --- Game page ---
+    // --- Game page and icon (Assets API) ---
 
-    fn game_thumbnails_url(&self, universe_id: u64, language: &str, rest: &str) -> String {
-        format!(
-            "{}/legacy-game-internationalization/v1/game-thumbnails/games/{}/language-codes/{}/{}",
-            self.base_url, universe_id, language, rest
-        )
-    }
-
-    /// The experience's source language code (`en`, ...). The game page shows
-    /// that language's thumbnail set. Public endpoint: no API key is sent.
-    pub async fn get_source_language(&self, universe_id: u64) -> Result<String> {
-        let url = format!(
-            "{}/v1/source-language/games/{}",
-            self.game_intl_base_url, universe_id
-        );
-        let body = self
-            .send_json(|| self.client.get(&url))
-            .await
-            .context("Failed to read the experience's source language")?;
-        as_text(&body["languageCode"])
-            .ok_or_else(|| anyhow!("Source language response has no languageCode: {}", body))
-    }
-
-    /// The game page thumbnails for `language`, in display order, in every
-    /// moderation state. Public endpoint: no API key is sent.
-    pub async fn list_game_page_thumbnails(
-        &self,
-        universe_id: u64,
-        language: &str,
-    ) -> Result<Vec<GamePageThumbnail>> {
-        let url = format!(
-            "{}/v1/game-thumbnails/games/{}/images",
-            self.game_intl_base_url, universe_id
-        );
-        let body = self
-            .send_json(|| self.client.get(&url))
-            .await
-            .context("Failed to list game page thumbnails")?;
-        let set = body["data"].as_array().into_iter().flatten().find(|set| {
-            set["languageCode"]
-                .as_str()
-                .is_some_and(|code| code.eq_ignore_ascii_case(language))
-        });
-        Ok(set
-            .and_then(|set| set["mediaAssets"].as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|asset| {
-                Some(GamePageThumbnail {
-                    id: as_text(&asset["mediaAssetId"])?.parse().ok()?,
-                    alt_text: as_text(&asset["mediaAssetAltText"]).unwrap_or_default(),
-                    state: as_text(&asset["state"]).unwrap_or_default(),
-                })
-            })
-            .collect())
-    }
-
-    /// Adds an image to the game page and returns its media asset id.
-    pub async fn upload_game_page_thumbnail(
-        &self,
-        universe_id: u64,
-        language: &str,
-        image: (Vec<u8>, String),
-    ) -> Result<u64> {
-        let url = self.game_thumbnails_url(universe_id, language, "image");
-        // The endpoint binds the file from `gameThumbnailRequest.files`. The
-        // spec's `Files` is the same model property without its prefix.
+    /// The place's icon and game page thumbnails, as the Assets API holds them.
+    pub async fn get_place_images(&self, place_id: u64) -> Result<PlaceImages> {
+        let url = format!("{}/assets/v1/assets/{}", self.base_url, place_id);
         let body = self
             .send_json(|| {
-                let form = Form::new().part("gameThumbnailRequest.files", image_part(&image));
+                self.request(Method::GET, &url)
+                    .query(&[("readMask", "icon,previews")])
+            })
+            .await
+            .context("Failed to read the place's images (needs asset:read)")?;
+        Ok(PlaceImages {
+            icon: body["icon"].as_str().and_then(asset_id),
+            previews: body["previews"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| {
+                    Some(GamePageThumbnail {
+                        id: p["asset"].as_str().and_then(asset_id)?,
+                        alt_text: as_text(&p["altText"]).unwrap_or_default(),
+                    })
+                })
+                .collect(),
+        })
+    }
+
+    /// Replaces the place's whole game page list, in display order.
+    pub async fn set_game_page(&self, place_id: u64, page: &[GamePageThumbnail]) -> Result<()> {
+        let previews: Vec<Value> = page
+            .iter()
+            .map(|t| {
+                let mut preview = json!({ "asset": format!("assets/{}", t.id) });
+                if !t.alt_text.is_empty() {
+                    preview["altText"] = json!(t.alt_text);
+                }
+                preview
+            })
+            .collect();
+        self.update_place_asset(place_id, "previews", json!(previews))
+            .await
+            .context("Failed to set the game page thumbnails")
+    }
+
+    /// Points the place's icon at an uploaded image.
+    pub async fn set_place_icon(&self, place_id: u64, image_id: u64) -> Result<()> {
+        self.update_place_asset(place_id, "icon", json!(format!("assets/{}", image_id)))
+            .await
+            .context("Failed to set the experience icon")
+    }
+
+    async fn update_place_asset(&self, place_id: u64, field: &str, value: Value) -> Result<()> {
+        let url = format!("{}/assets/v1/assets/{}", self.base_url, place_id);
+        let request = json!({ "assetId": place_id, field: value }).to_string();
+        let operation = self
+            .send_json(|| {
+                self.request(Method::PATCH, &url)
+                    .query(&[("updateMask", field)])
+                    .multipart(Form::new().text("request", request.clone()))
+            })
+            .await?;
+        self.wait_for_asset(operation).await?;
+        Ok(())
+    }
+
+    /// Uploads an Open Use image and returns its asset id. Icons and game page
+    /// thumbnails refuse an image with any other privacy setting. `owner` is
+    /// the universe's owner, `users/<id>` or `groups/<id>`.
+    pub async fn upload_image(
+        &self,
+        owner: &str,
+        name: &str,
+        image: (Vec<u8>, String),
+    ) -> Result<u64> {
+        let creator = match owner.split_once('/') {
+            Some(("users", id)) => json!({ "userId": id }),
+            Some(("groups", id)) => json!({ "groupId": id }),
+            _ => return Err(anyhow!("Can't tell who owns the experience: '{}'", owner)),
+        };
+        let url = format!("{}/assets/v1/assets", self.base_url);
+        let request = json!({
+            "assetType": "Image",
+            "displayName": name.chars().take(50).collect::<String>(),
+            "description": "Uploaded by rblxsync",
+            "creationContext": { "creator": creator, "assetPrivacy": "openUse" },
+        })
+        .to_string();
+        let operation = self
+            .send_json(|| {
+                let form = Form::new()
+                    .text("request", request.clone())
+                    .part("fileContent", image_part(&image));
                 self.request(Method::POST, &url).multipart(form)
             })
             .await?;
-        as_text(&body["mediaAssetId"])
+        let asset = self.wait_for_asset(operation).await?;
+        let state = asset["moderationResult"]["moderationState"].as_str();
+        if state == Some("Rejected") {
+            return Err(anyhow!("Roblox moderation rejected the image"));
+        }
+        as_text(&asset["assetId"])
             .and_then(|id| id.parse().ok())
-            .ok_or_else(|| anyhow!("Uploaded game page thumbnail has no id. Response: {}", body))
+            .ok_or_else(|| anyhow!("Uploaded image has no id. Response: {}", asset))
     }
 
-    pub async fn set_game_page_thumbnail_alt_text(
-        &self,
-        universe_id: u64,
-        language: &str,
-        id: u64,
-        alt_text: &str,
-    ) -> Result<()> {
-        let url = self.game_thumbnails_url(universe_id, language, "alt-text");
-        let body = json!({ "thumbnailId": id, "altText": alt_text });
-        self.send_text(|| self.request(Method::POST, &url).json(&body))
-            .await?;
-        Ok(())
-    }
-
-    /// Sets the game page order. `ids` lists every thumbnail on the page.
-    pub async fn order_game_page_thumbnails(
-        &self,
-        universe_id: u64,
-        language: &str,
-        ids: &[u64],
-    ) -> Result<()> {
-        let url = self.game_thumbnails_url(universe_id, language, "images/order");
-        let body = json!({ "mediaAssetIds": ids });
-        self.send_text(|| self.request(Method::POST, &url).json(&body))
-            .await
-            .context("Failed to order game page thumbnails")?;
-        Ok(())
-    }
-
-    pub async fn delete_game_page_thumbnail(
-        &self,
-        universe_id: u64,
-        language: &str,
-        id: u64,
-    ) -> Result<()> {
-        let url = self.game_thumbnails_url(universe_id, language, &format!("images/{}", id));
-        self.send_text(|| self.request(Method::DELETE, &url))
-            .await?;
-        Ok(())
+    /// Waits for an Assets API operation (up to a minute) and returns its response.
+    async fn wait_for_asset(&self, mut operation: Value) -> Result<Value> {
+        let path = as_text(&operation["path"]).unwrap_or_default();
+        let url = format!("{}/assets/v1/{}", self.base_url, path);
+        for _ in 0..30 {
+            if operation["done"].as_bool() == Some(true) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            operation = self.send_json(|| self.request(Method::GET, &url)).await?;
+        }
+        if operation["done"].as_bool() != Some(true) {
+            return Err(anyhow!("{} didn't finish within a minute", path));
+        }
+        if !operation["error"].is_null() {
+            // The top-level error is often only "Unknown"; the reasons are in
+            // the metadata.
+            let reasons: Vec<&str> = operation["metadata"]["errors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e["error"]["message"].as_str())
+                .collect();
+            return Err(match reasons.is_empty() {
+                true => anyhow!("Roblox refused it: {}", operation["error"]),
+                false => anyhow!("Roblox refused it: {}", reasons.join("; ")),
+            });
+        }
+        Ok(operation["response"].take())
     }
 
     // --- Home page (thumbnail personalization, experimental) ---
