@@ -7,7 +7,15 @@
 //! environment's entry in its `ids` map) into it, leaving every other byte of
 //! the file untouched.
 
-/// Insert `id: <id>` into the list item under top-level `section` whose `name`
+/// The key an entry of `section` keeps its id under.
+fn id_key(section: &str) -> &'static str {
+    match section {
+        "places" => "place_id",
+        _ => "id",
+    }
+}
+
+/// Insert `id: <id>` (`place_id:` for a place) into the list item under top-level `section` whose `name`
 /// equals `name`, if that item does not already have an `id`. Returns the new
 /// YAML text on success, or None if the item couldn't be located (caller then
 /// warns the user to run `import`).
@@ -22,11 +30,15 @@ pub fn insert_id(yaml: &str, section: &str, name: &str, id: u64) -> Option<Strin
     // Already has an id? Return unchanged rather than duplicating the key.
     // (Documented choice: never write a second `id:` into an item that
     // already has one.)
-    if item_has_key(&lines, start, end, key_indent, "id") {
+    let key = id_key(section);
+    if item_has_key(&lines, start, end, key_indent, key) {
         return Some(yaml.to_string());
     }
     let mut out = owned(&lines);
-    out.insert(start + 1, format!("{}id: {}", " ".repeat(key_indent), id));
+    out.insert(
+        start + 1,
+        format!("{}{}: {}", " ".repeat(key_indent), key, id),
+    );
     Some(rejoin(yaml, out))
 }
 
@@ -41,7 +53,7 @@ pub fn insert_env_id(yaml: &str, section: &str, name: &str, env: &str, id: u64) 
     let mut out = owned(&lines);
 
     let Some(ids_line) = key_line(&lines, start, end, key_indent, "ids") else {
-        let after = key_line(&lines, start, end, key_indent, "id").unwrap_or(start);
+        let after = key_line(&lines, start, end, key_indent, id_key(section)).unwrap_or(start);
         let line = format!("{}ids: {{ {}: {} }}", " ".repeat(key_indent), env, id);
         out.insert(after + 1, line);
         return Some(rejoin(yaml, out));

@@ -636,7 +636,6 @@ impl RobloxClient {
             .ok_or_else(|| anyhow!("Created place has no id. Response: {}", response))
     }
 
-
     /// Fetch a single place via Open Cloud (`cloud/v2`). Universe-scoped, so a
     /// place id that does not belong to `universe_id` returns a 404 — this is
     /// how `import` validates user-supplied `--place-id` values. Returns the
@@ -1084,21 +1083,31 @@ mod tests {
         assert!(msg.contains("game pass detail"), "msg: {}", msg);
     }
 
+    // The list is public, so the API key stays out of it.
     #[tokio::test]
-    async fn list_places_returns_root_place_id() {
+    async fn list_places_pages_without_the_api_key() {
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/cloud/v2/universes/1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "displayName": "My Game",
-                "description": "desc",
-                "rootPlace": "universes/1/places/42"
-            })))
-            .mount(&server)
-            .await;
+        for (cursor, id, next) in [("", 42, json!("more")), ("more", 43, json!(null))] {
+            Mock::given(method("GET"))
+                .and(path("/v1/universes/1/places"))
+                .and(query_param("cursor", cursor))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "data": [{"id": id, "universeId": 1, "name": format!("Place {}", id)}],
+                    "nextPageCursor": next,
+                })))
+                .mount(&server)
+                .await;
+        }
 
-        let result = client(&server).list_places(1).await.unwrap();
-        assert_eq!(result, vec![42]);
+        let places = client(&server).list_places(1).await.unwrap();
+        assert_eq!(
+            places,
+            vec![(42, "Place 42".to_string()), (43, "Place 43".to_string())]
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|r| !r.headers.contains_key("x-api-key")));
     }
 
     #[tokio::test]
@@ -1142,19 +1151,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn list_places_empty_when_no_root_place() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/cloud/v2/universes/1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "displayName": "My Game",
-                "description": "desc"
-            })))
-            .mount(&server)
-            .await;
-
-        let result = client(&server).list_places(1).await.unwrap();
-        assert!(result.is_empty());
+    #[test]
+    fn root_place_id_reads_the_path() {
+        let universe = json!({"rootPlace": "universes/1/places/42"});
+        assert_eq!(root_place_id(&universe).unwrap(), 42);
+        assert!(root_place_id(&json!({})).is_err());
     }
 }

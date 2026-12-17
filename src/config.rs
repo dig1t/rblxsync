@@ -458,6 +458,17 @@ impl RblxSyncConfig {
         resolved.env = Some(env.to_string());
         Ok(resolved)
     }
+
+    /// A place's name as the config file has it: without the `name_prefix`
+    /// [`resolve`](Self::resolve) put in front.
+    pub fn name_in_file<'a>(&self, name: &'a str) -> &'a str {
+        (self.env.as_ref())
+            .and_then(|env| self.environments.get(env))
+            .and_then(|overlay| overlay.get("name_prefix"))
+            .and_then(Value::as_str)
+            .and_then(|prefix| name.strip_prefix(prefix))
+            .unwrap_or(name)
+    }
 }
 
 #[cfg(test)]

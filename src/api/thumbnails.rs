@@ -27,7 +27,11 @@ pub struct PlaceImages {
 
 /// The id in an asset path: `assets/123` or `assets/123/versions/1`.
 fn asset_id(path: &str) -> Option<u64> {
-    path.strip_prefix("assets/")?.split('/').next()?.parse().ok()
+    path.strip_prefix("assets/")?
+        .split('/')
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// A home page thumbnail.
