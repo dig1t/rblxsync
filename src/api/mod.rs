@@ -4,11 +4,23 @@ use serde::{de::DeserializeOwned, Deserialize};
 use std::path::Path;
 
 mod thumbnails;
-pub use thumbnails::{GamePageThumbnail, HomePageThumbnail, PersonalizedConfig};
+pub use thumbnails::{GamePageThumbnail, HomePageThumbnail, PersonalizedConfig, PlaceImages};
 
 const BASE_URL: &str = "https://apis.roblox.com";
 const BADGES_BASE_URL: &str = "https://badges.roblox.com";
-const GAME_INTL_BASE_URL: &str = "https://gameinternationalization.roblox.com";
+const DEVELOP_BASE_URL: &str = "https://develop.roblox.com";
+/// Roblox's Baseplate template, which a new place starts as.
+const BASEPLATE_PLACE_ID: u64 = 95206881;
+
+/// The root place id in a universe resource: the last segment of its
+/// `rootPlace` path (`universes/{u}/places/{placeId}`).
+pub fn root_place_id(universe: &serde_json::Value) -> Result<u64> {
+    universe["rootPlace"]
+        .as_str()
+        .and_then(|path| path.rsplit('/').next())
+        .and_then(|id| id.parse().ok())
+        .ok_or_else(|| anyhow!("The universe has no root place: {}", universe["rootPlace"]))
+}
 
 /// Truncates a response body for logging to reduce sensitive data spill in CI logs.
 fn truncate_body(text: &str) -> String {
@@ -70,7 +82,7 @@ pub struct RobloxClient {
     api_key: String,
     base_url: String,
     badges_base_url: String,
-    game_intl_base_url: String,
+    develop_base_url: String,
 }
 
 impl RobloxClient {
@@ -80,7 +92,7 @@ impl RobloxClient {
             api_key,
             base_url: BASE_URL.to_string(),
             badges_base_url: BADGES_BASE_URL.to_string(),
-            game_intl_base_url: GAME_INTL_BASE_URL.to_string(),
+            develop_base_url: DEVELOP_BASE_URL.to_string(),
         }
     }
 
@@ -92,7 +104,7 @@ impl RobloxClient {
             api_key,
             base_url: base_url.clone(),
             badges_base_url: base_url.clone(),
-            game_intl_base_url: base_url,
+            develop_base_url: base_url,
         }
     }
 
@@ -434,15 +446,9 @@ impl RobloxClient {
     }
 
     // --- Badges ---
-    // Note: Badges API is on badges.roblox.com for v1? The user query says:
-    // https://badges.roblox.com/v1/universes/{universeId}/badges
-    // Actually, Open Cloud might be apis.roblox.com now?
-    // User query explicitly says: https://badges.roblox.com/v1/universes/{universeId}/badges
-    // Wait, the new Open Cloud APIs for badges are usually apis.roblox.com/badges/v1...
-    // Checking references... User provided: "New Monetization APIs (Dec 2025)..."
-    // But for Badges, they listed: https://badges.roblox.com/v1/universes/{universeId}/badges
-    // I will use the URL provided by the user.
 
+    /// Every enabled badge of a universe. Public endpoint: a key without the
+    /// badge scope would get a 403 where no key at all gets the list.
     pub async fn list_badges(
         &self,
         universe_id: u64,
@@ -456,7 +462,7 @@ impl RobloxClient {
         let mut all_data = Vec::new();
         let mut cursor = cursor;
         loop {
-            let mut req = self.request(Method::GET, &url).query(&[("limit", "100")]);
+            let mut req = self.client.get(&url).query(&[("limit", "100")]);
             if let Some(c) = &cursor {
                 req = req.query(&[("cursor", c)]);
             }
@@ -574,30 +580,54 @@ impl RobloxClient {
 
     // --- Places ---
 
-    /// Returns the place IDs belonging to a universe.
-    ///
-    /// Endpoint surprise: Open Cloud (x-api-key) has **no** "list all places in
-    /// a universe" endpoint. `cloud/v2/.../places/{place_id}` only fetches a
-    /// single known place, and `develop.roblox.com/v1/universes/{id}/places`
-    /// requires cookie auth (not the API key this client holds). The only
-    /// place data reachable with the API key is the universe's `rootPlace`
-    /// (see [`get_universe`]), so this returns the root place ID (a single-
-    /// element vec, or empty if the universe has no `rootPlace`).
-    ///
-    /// The `rootPlace` is a resource path `universes/{u}/places/{placeId}`;
-    /// the place ID is the final path segment.
-    pub async fn list_places(&self, universe_id: u64) -> Result<Vec<u64>> {
-        let universe = self.get_universe(universe_id).await?;
-        let root_place = universe.get("rootPlace").and_then(|v| v.as_str());
-        let Some(path) = root_place else {
-            return Ok(Vec::new());
-        };
-        let place_id = path
-            .rsplit('/')
-            .next()
-            .and_then(|seg| seg.parse::<u64>().ok())
-            .ok_or_else(|| anyhow!("Could not parse place ID from rootPlace path: {}", path))?;
-        Ok(vec![place_id])
+    /// The universe's root place id.
+    pub async fn get_root_place_id(&self, universe_id: u64) -> Result<u64> {
+        root_place_id(&self.get_universe(universe_id).await?)
+    }
+
+    /// Every place of a universe as `(id, name)`. Public endpoint: no API key
+    /// is sent, and it answers for private experiences too.
+    pub async fn list_places(&self, universe_id: u64) -> Result<Vec<(u64, String)>> {
+        let url = format!(
+            "{}/v1/universes/{}/places",
+            self.develop_base_url, universe_id
+        );
+        let mut places = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let request = self
+                .client
+                .get(&url)
+                .query(&[("limit", "100"), ("cursor", cursor.as_str())]);
+            let page: ListResponse<serde_json::Value> = self
+                .execute(request)
+                .await
+                .context("Failed to list the experience's places")?;
+            places.extend(page.data.iter().filter_map(|p| {
+                let name = p["name"].as_str().unwrap_or_default().to_string();
+                Some((p["id"].as_u64()?, name))
+            }));
+            match page.next_page_cursor {
+                Some(next) if !next.is_empty() => cursor = next,
+                _ => return Ok(places),
+            }
+        }
+    }
+
+    /// Adds a place to the universe, a copy of Roblox's Baseplate, and returns
+    /// its id. Roblox has no endpoint that deletes a place.
+    pub async fn create_place(&self, universe_id: u64) -> Result<u64> {
+        let url = format!(
+            "{}/universes/v1/user/universes/{}/places",
+            self.base_url, universe_id
+        );
+        let body = serde_json::json!({ "templatePlaceId": BASEPLATE_PLACE_ID });
+        let response: serde_json::Value = self
+            .execute(self.request(Method::POST, &url).json(&body))
+            .await?;
+        response["placeId"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("Created place has no id. Response: {}", response))
     }
 
     /// Fetch a single place via Open Cloud (`cloud/v2`). Universe-scoped, so a
@@ -953,6 +983,10 @@ mod tests {
 
         let result = client(&server).list_badges(1, None).await.unwrap();
         assert_eq!(result.data.len(), 3);
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|r| !r.headers.contains_key("x-api-key")));
     }
 
     #[tokio::test]
@@ -1047,21 +1081,31 @@ mod tests {
         assert!(msg.contains("game pass detail"), "msg: {}", msg);
     }
 
+    // The list is public, so the API key stays out of it.
     #[tokio::test]
-    async fn list_places_returns_root_place_id() {
+    async fn list_places_pages_without_the_api_key() {
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/cloud/v2/universes/1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "displayName": "My Game",
-                "description": "desc",
-                "rootPlace": "universes/1/places/42"
-            })))
-            .mount(&server)
-            .await;
+        for (cursor, id, next) in [("", 42, json!("more")), ("more", 43, json!(null))] {
+            Mock::given(method("GET"))
+                .and(path("/v1/universes/1/places"))
+                .and(query_param("cursor", cursor))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "data": [{"id": id, "universeId": 1, "name": format!("Place {}", id)}],
+                    "nextPageCursor": next,
+                })))
+                .mount(&server)
+                .await;
+        }
 
-        let result = client(&server).list_places(1).await.unwrap();
-        assert_eq!(result, vec![42]);
+        let places = client(&server).list_places(1).await.unwrap();
+        assert_eq!(
+            places,
+            vec![(42, "Place 42".to_string()), (43, "Place 43".to_string())]
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|r| !r.headers.contains_key("x-api-key")));
     }
 
     #[tokio::test]
@@ -1105,19 +1149,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn list_places_empty_when_no_root_place() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/cloud/v2/universes/1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "displayName": "My Game",
-                "description": "desc"
-            })))
-            .mount(&server)
-            .await;
-
-        let result = client(&server).list_places(1).await.unwrap();
-        assert!(result.is_empty());
+    #[test]
+    fn root_place_id_reads_the_path() {
+        let universe = json!({"rootPlace": "universes/1/places/42"});
+        assert_eq!(root_place_id(&universe).unwrap(), 42);
+        assert!(root_place_id(&json!({})).is_err());
     }
 }

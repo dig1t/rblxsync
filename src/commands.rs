@@ -1,4 +1,4 @@
-use crate::api::RobloxClient;
+use crate::api::{root_place_id, RobloxClient};
 use crate::config::{
     check_environment, BadgeConfig, DeveloperProductConfig, GamePassConfig, PlaceConfig,
     PrivateServerCost, RblxSyncConfig, UniverseConfig,
@@ -114,11 +114,23 @@ pub fn validate(config: &RblxSyncConfig) -> Result<()> {
         }
     }
 
+    let new_places: Vec<&str> = (config.places.iter())
+        .filter(|p| p.create)
+        .filter_map(|p| p.name.as_deref())
+        .collect();
+    check_for_duplicates(&new_places, "place")?;
     for place in &config.places {
-        // Only the top level: a place missing from one environment is fine.
-        if config.env.is_none() && place.place_id.is_none() && place.ids.is_empty() {
+        if place.create && place.place_id.is_none() && place.name.is_none() {
             return Err(anyhow!(
-                "Place {}: needs a `place_id`, or `ids` for the environments it is in",
+                "Place {}: `create: true` needs a `name`",
+                place.label()
+            ));
+        }
+        // Only the top level: a place missing from one environment is fine.
+        if config.env.is_none() && place.place_id.is_none() && place.ids.is_empty() && !place.create
+        {
+            return Err(anyhow!(
+                "Place {}: needs a `place_id`, `ids` for the environments it is in, or `create: true` to add it to the experience",
                 place.label()
             ));
         }
@@ -330,11 +342,11 @@ async fn preflight(
         .iter()
         .any(|p| p.place_id.is_some() && !root_clash(p).is_empty())
     {
-        match client.list_places(universe_id).await {
-            Ok(roots) => {
+        match client.get_root_place_id(universe_id).await {
+            Ok(root) => {
                 for place in &config.places {
                     let clash = root_clash(place);
-                    if place.place_id.is_some_and(|id| roots.contains(&id)) && !clash.is_empty() {
+                    if place.place_id == Some(root) && !clash.is_empty() {
                         errors.push(format!(
                             "Place {} is the root place, so its {} is the experience's, which `universe:` already sets. Set it in one of the two",
                             place.label(),
@@ -394,6 +406,7 @@ pub async fn run(
     validate(&config)?;
 
     let universe_id = config.universe.id;
+    check_place_write_back(&config, config_path)?;
 
     // Preflight: catch everything knowable BEFORE any mutation, so a failed
     // run never half-applies (no resources created, no Robux spent on a config
@@ -447,7 +460,7 @@ pub async fn run(
         if config.universe.has_settings() {
             sync_universe_settings(universe_id, &config, &mut state, &client, dry_run).await?;
         }
-        sync_places(universe_id, &config, &client, dry_run).await?;
+        sync_places(universe_id, &config, &client, dry_run, config_path).await?;
         thumbnail_plan
             .apply(&mut state, &client, lock_root(config_path))
             .await
@@ -497,7 +510,7 @@ pub async fn publish(config: RblxSyncConfig, client: RobloxClient) -> Result<()>
                 warn!(
                     "Skipping place {}: {}",
                     place.label(),
-                    missing_place_id(&config)
+                    missing_place_id(&config, place)
                 );
                 continue;
             };
@@ -524,7 +537,10 @@ pub async fn publish(config: RblxSyncConfig, client: RobloxClient) -> Result<()>
 }
 
 /// Why a place entry has no id in this run's universe.
-fn missing_place_id(config: &RblxSyncConfig) -> String {
+fn missing_place_id(config: &RblxSyncConfig, place: &PlaceConfig) -> String {
+    if place.create {
+        return "it doesn't exist yet. `rblxsync run` creates it".to_string();
+    }
     match &config.env {
         Some(env) => format!(
             "it has no id for environment '{}' (add `ids: {{ {}: <place id> }}`)",
@@ -541,6 +557,42 @@ fn lock_root(config_path: &Path) -> &Path {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
+}
+
+/// The config text with `id` added to the entry named `name`, or `None` when
+/// the entry can't be found or the result no longer loads (the edit is textual).
+fn with_id(yaml: &str, env: Option<&str>, section: &str, name: &str, id: u64) -> Option<String> {
+    match env {
+        Some(env) => yml_edit::insert_env_id(yaml, section, name, env, id),
+        None => yml_edit::insert_id(yaml, section, name, id),
+    }
+    .filter(|text| serde_yaml::from_str::<RblxSyncConfig>(text).is_ok())
+}
+
+/// Stops a run that would create a place whose id it couldn't write into the
+/// config: the next run would create it again, and a place can't be deleted.
+fn check_place_write_back(config: &RblxSyncConfig, config_path: &Path) -> Result<()> {
+    let env = config.env.as_deref();
+    for (i, place) in config.places.iter().enumerate() {
+        let (None, true, Some(name)) = (place.place_id, place.create, &place.name) else {
+            continue;
+        };
+        let yaml = std::fs::read_to_string(config_path)
+            .with_context(|| format!("Failed to read config {:?}", config_path))?;
+        let probe = u64::MAX;
+        let lands = with_id(&yaml, env, "places", config.name_in_file(name), probe)
+            .and_then(|text| serde_yaml::from_str::<RblxSyncConfig>(&text).ok())
+            .and_then(|written| written.resolve(env).ok())
+            .is_some_and(|written| written.places[i].place_id == Some(probe));
+        if !lands {
+            bail!(
+                "Place {}: rblxsync can't write an id into its entry in {:?}, so it won't create the place (it would create another on the next run). Write the entry in block style, one `- name: ...` per place, each name used once. No changes were made.",
+                place.label(),
+                config_path
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Immediately write a newly-created (or name-matched) resource's id back into
@@ -567,13 +619,7 @@ fn write_back_id(
     let yaml = std::fs::read_to_string(config_path)
         .with_context(|| format!("Failed to read config for id write-back: {:?}", config_path))?;
 
-    // The edit is textual, so it's only saved if the file still loads.
-    let updated = match env {
-        Some(env) => yml_edit::insert_env_id(&yaml, section, name, env, id),
-        None => yml_edit::insert_id(&yaml, section, name, id),
-    }
-    .filter(|text| serde_yaml::from_str::<RblxSyncConfig>(text).is_ok());
-    match (updated, env) {
+    match (with_id(&yaml, env, section, name, id), env) {
         (Some(updated), _) => crate::fsutil::atomic_write(config_path, updated.as_bytes())
             .context("Failed to write config after id write-back")?,
         (None, Some(env)) => warn!(
@@ -785,22 +831,31 @@ pub async fn import(
         warn!("Roblox's API does not list DISABLED badges, so they are not auto-imported. Re-run with `--badge-id <id>` for any disabled badge you want rblxsync to manage.");
     }
 
-    // Places: the API key can only auto-discover the root place. Any extra
-    // place ids the user passes via --place-id are validated + named through
-    // the universe-scoped single-place GET (a wrong id/universe returns 404).
-    let root_place_ids = client.list_places(universe_id).await?;
+    // Places: every one Roblox lists for the universe. If the list can't be
+    // read, the root place and any --place-id still come in.
+    let root_place = root_place_id(&remote_universe).ok();
+    let listed: Vec<u64> = match client.list_places(universe_id).await {
+        Ok(places) => places.into_iter().map(|(id, _)| id).collect(),
+        Err(e) => {
+            warn!(
+                "Could not list the experience's places, so only the root place is imported. Pass `--place-id <id>` (repeatable) for the others: {:#}",
+                e
+            );
+            root_place.into_iter().collect()
+        }
+    };
     let mut remote_places: Vec<(u64, serde_json::Value)> = Vec::new();
-    for pid in &root_place_ids {
-        // The root place is this universe's by definition; reading it only
-        // adds its settings, so a failed read keeps it without them.
+    for pid in listed {
+        // It's this universe's place; reading it only adds its settings, so a
+        // failed read keeps it without them.
         let place = client
-            .get_place(universe_id, *pid)
+            .get_place(universe_id, pid)
             .await
             .unwrap_or_else(|e| {
-                warn!("Could not read the root place {}'s settings: {}", pid, e);
+                warn!("Could not read place {}'s settings: {}", pid, e);
                 serde_json::Value::Null
             });
-        remote_places.push((*pid, place));
+        remote_places.push((pid, place));
     }
     for pid in &place_ids {
         if remote_places.iter().any(|(id, _)| id == pid) {
@@ -858,13 +913,15 @@ pub async fn import(
     };
     let root_size = remote_places
         .iter()
-        .find(|(id, _)| root_place_ids.contains(id))
+        .find(|(id, _)| Some(*id) == root_place)
         .and_then(|(_, place)| place["serverSize"].as_u64())
         .and_then(|size| u32::try_from(size).ok());
     let universe = UniverseConfig {
         id: universe_id,
         name: remote_name.clone(),
         description: remote_description.clone(),
+        // Not imported (there's no local file to point at), so it carries over.
+        icon: existing_universe.and_then(|u| u.icon.clone()),
         genre: None,
         playable_devices: existing_universe
             .and_then(|u| u.playable_devices.clone())
@@ -979,8 +1036,22 @@ pub async fn import(
         .map(|c| c.places.clone())
         .unwrap_or_default();
     for (pid, remote) in &remote_places {
-        let index = match places.iter().position(|p| p.place_id == Some(*pid)) {
-            Some(index) => index,
+        // An entry waiting for its place takes the id of the one with its name.
+        let remote_name = remote["displayName"].as_str().map(str::to_lowercase);
+        let same_name = |p: &PlaceConfig| {
+            p.place_id.is_none()
+                && p.name.is_some()
+                && p.name.as_ref().map(|n| n.to_lowercase()) == remote_name
+        };
+        let index = places
+            .iter()
+            .position(|p| p.place_id == Some(*pid))
+            .or_else(|| places.iter().position(same_name));
+        let index = match index {
+            Some(index) => {
+                places[index].place_id = Some(*pid);
+                index
+            }
             None => {
                 places.push(PlaceConfig {
                     place_id: Some(*pid),
@@ -993,7 +1064,7 @@ pub async fn import(
             continue;
         }
         let place = &mut places[index];
-        let subplace = !root_place_ids.contains(pid);
+        let subplace = Some(*pid) != root_place;
         let text = |key: &str| {
             remote[key]
                 .as_str()
@@ -1008,10 +1079,6 @@ pub async fn import(
             .and_then(|size| u32::try_from(size).ok())
             .filter(|_| subplace || universe.max_players.is_none());
     }
-    if !remote_places.is_empty() {
-        warn!("The API key auto-discovers only the root place. Re-run with `--place-id <id>` (repeatable) to import additional places, or add them to the `places:` section manually. Set each place's `file_path` to publish it.");
-    }
-
     let merged_config = RblxSyncConfig {
         assets_dir: existing_config
             .as_ref()
@@ -2284,8 +2351,8 @@ async fn sync_badges(
     Ok(())
 }
 
-/// Syncs each place's name, description and server size. Places can't be
-/// created, so an entry with no id in this universe is skipped. Each place is
+/// Syncs each place's name, description and server size. An entry with no id in
+/// this universe is created with `create: true`, else skipped. Each place is
 /// read first and only the fields that differ are sent: Roblox refuses any
 /// update while a place is open in Team Create, so a PATCH that changes
 /// nothing could still fail the run.
@@ -2294,6 +2361,7 @@ async fn sync_places(
     config: &RblxSyncConfig,
     client: &RobloxClient,
     dry_run: bool,
+    config_path: &Path,
 ) -> Result<()> {
     let places: Vec<&PlaceConfig> = config.places.iter().filter(|p| p.has_settings()).collect();
     if places.is_empty() {
@@ -2304,14 +2372,26 @@ async fn sync_places(
     let mut updated_count = 0;
     let mut skipped_count = 0;
     for place in places {
-        let Some(place_id) = place.place_id else {
-            warn!(
-                "  [SKIP] Place {} - {}",
-                place.label(),
-                missing_place_id(config)
-            );
-            skipped_count += 1;
-            continue;
+        let place_id = match (place.place_id, &place.name) {
+            (Some(id), _) => id,
+            (None, Some(name)) if place.create => {
+                match add_place(universe_id, name, config, client, dry_run, config_path).await? {
+                    Some(id) => id,
+                    None => {
+                        updated_count += 1;
+                        continue;
+                    }
+                }
+            }
+            _ => {
+                warn!(
+                    "  [SKIP] Place {} - {}",
+                    place.label(),
+                    missing_place_id(config, place)
+                );
+                skipped_count += 1;
+                continue;
+            }
         };
         if sync_place(universe_id, place_id, place, client, dry_run).await? {
             updated_count += 1;
@@ -2325,6 +2405,76 @@ async fn sync_places(
         updated_count, skipped_count
     );
     Ok(())
+}
+
+/// Finds or creates the place of a `create: true` entry and writes its id into
+/// the config. A place already called that, and listed by no other entry, is
+/// taken over instead of making a second one. Returns `None` when a dry run
+/// would create it.
+async fn add_place(
+    universe_id: u64,
+    name: &str,
+    config: &RblxSyncConfig,
+    client: &RobloxClient,
+    dry_run: bool,
+    config_path: &Path,
+) -> Result<Option<u64>> {
+    let existing = match client.list_places(universe_id).await {
+        Ok(places) => places,
+        Err(e) if dry_run => {
+            warn!(
+                "Dry Run: could not list places (assuming '{}' is new): {:#}",
+                name, e
+            );
+            Vec::new()
+        }
+        Err(e) => return Err(e),
+    };
+    let claimed = |id: u64| config.places.iter().any(|p| p.place_id == Some(id));
+    let found = existing
+        .iter()
+        .find(|(id, n)| n.to_lowercase() == name.to_lowercase() && !claimed(*id))
+        .map(|(id, _)| *id);
+
+    let id = match found {
+        Some(id) => {
+            info!("  [FOUND] Place '{}' (ID: {}) - matched by name", name, id);
+            id
+        }
+        None if dry_run => {
+            info!("  [CREATE] Place '{}' - would create", name);
+            return Ok(None);
+        }
+        None => {
+            let id = client.create_place(universe_id).await.with_context(|| {
+                format!(
+                    "Failed to create place '{}' (needs universe.place:write)",
+                    name
+                )
+            })?;
+            info!("  [CREATED] Place '{}' (ID: {})", name, id);
+            id
+        }
+    };
+    if !dry_run {
+        write_back_id(
+            config_path,
+            config.env.as_deref(),
+            "places",
+            config.name_in_file(name),
+            id,
+        )?;
+    }
+    // A new place answers 404 for a moment.
+    if found.is_none() {
+        for _ in 0..15 {
+            if client.get_place(universe_id, id).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    }
+    Ok(Some(id))
 }
 
 /// Syncs one place's name, description and server size: reads it, then sends
@@ -2623,6 +2773,7 @@ mod tests {
                 id: 1,
                 name: None,
                 description: None,
+                icon: None,
                 genre: None,
                 playable_devices: None,
                 max_players: None,
@@ -4138,6 +4289,14 @@ mod tests {
         let msg = validate(&no_id).unwrap_err().to_string();
         assert!(msg.contains("needs a `place_id`"), "{}", msg);
 
+        validate(&parse(
+            "universe: { id: 1 }\nplaces:\n  - name: Lobby\n    create: true\n",
+        ))
+        .unwrap();
+        let unnamed = parse("universe: { id: 1 }\nplaces:\n  - create: true\n");
+        let msg = validate(&unnamed).unwrap_err().to_string();
+        assert!(msg.contains("needs a `name`"), "{}", msg);
+
         let no_file = parse("universe: { id: 1 }\nplaces:\n  - place_id: 5\n    publish: true\n");
         let msg = validate(&no_file).unwrap_err().to_string();
         assert!(msg.contains("needs a `file_path`"), "{}", msg);
@@ -4423,6 +4582,134 @@ mod tests {
         assert!(err.to_string().contains("[10]"), "{}", err);
     }
 
+    /// The public place list of `universe`.
+    async fn mount_place_list(server: &MockServer, universe: u64, places: &[(u64, &str)]) {
+        let data: Vec<_> = (places.iter())
+            .map(|(id, name)| json!({"id": id, "name": name}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path(format!("/v1/universes/{}/places", universe)))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": data, "nextPageCursor": null})),
+            )
+            .mount(server)
+            .await;
+    }
+
+    // A dev run adds the place to the dev universe, names it with the
+    // environment's prefix and writes its id under `ids`. The next one finds
+    // it there. A dry run only says so.
+    #[tokio::test]
+    async fn create_adds_a_missing_place_once() {
+        let server = MockServer::start().await;
+        mount_place_list(&server, 2, &[(20, "[dev] Game")]).await;
+        Mock::given(method("POST"))
+            .and(path("/universes/v1/user/universes/2/places"))
+            .and(body_json(json!({"templatePlaceId": 95206881})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"placeId": 21})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/cloud/v2/universes/2/places/21"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"displayName": "Baseplate"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/cloud/v2/universes/2/places/21"))
+            .and(body_json(json!({"displayName": "[dev] Lobby"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("rblxsync.yml");
+        std::fs::write(
+            &cfg,
+            "universe:\n  id: 1\nenvironments:\n  dev:\n    name_prefix: \"[dev] \"\n    universe:\n      id: 2\n\
+             places:\n  - name: Lobby # where players wait\n    place_id: 10\n    create: true\n",
+        )
+        .unwrap();
+        let load = || {
+            let config = RblxSyncConfig::load(&cfg).unwrap();
+            config.resolve(Some("dev")).unwrap()
+        };
+        check_place_write_back(&load(), &cfg).unwrap();
+
+        let before = std::fs::read_to_string(&cfg).unwrap();
+        sync_places(2, &load(), &client(&server), true, &cfg)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+
+        sync_places(2, &load(), &client(&server), false, &cfg)
+            .await
+            .unwrap();
+        assert_eq!(load().places[0].place_id, Some(21));
+        let written = std::fs::read_to_string(&cfg).unwrap();
+        assert!(
+            written.contains("# where players wait\n    place_id: 10\n    ids: { dev: 21 }\n"),
+            "{}",
+            written
+        );
+    }
+
+    // A place that already has the name is taken over, unless another entry
+    // lists it.
+    #[tokio::test]
+    async fn create_takes_over_a_place_with_the_same_name() {
+        let server = MockServer::start().await;
+        mount_place_list(&server, 1, &[(5, "lobby"), (6, "Lobby")]).await;
+        mount_place(&server, 5, json!({"displayName": "Main"})).await;
+        mount_place(&server, 6, json!({"displayName": "Lobby"})).await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("rblxsync.yml");
+        std::fs::write(
+            &cfg,
+            "universe:\n  id: 1\nplaces:\n  - place_id: 5\n  - name: Lobby\n    create: true\n",
+        )
+        .unwrap();
+        let config = RblxSyncConfig::load(&cfg).unwrap();
+        sync_places(1, &config, &client(&server), false, &cfg)
+            .await
+            .unwrap();
+        let written = RblxSyncConfig::load(&cfg).unwrap();
+        assert_eq!(written.places[1].place_id, Some(6));
+    }
+
+    // A place can't be deleted, so a run that couldn't record the new id stops
+    // before it sends anything.
+    #[tokio::test]
+    async fn create_needs_an_entry_it_can_write_the_id_into() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("rblxsync.yml");
+        for places in [
+            "places: [{ name: Lobby, create: true }]\n",
+            "places:\n  - place_id: 5\n    name: Lobby\n  - name: Lobby\n    create: true\n",
+        ] {
+            std::fs::write(&cfg, format!("universe:\n  id: 1\n{}", places)).unwrap();
+            let config = RblxSyncConfig::load(&cfg).unwrap();
+            let state = SyncState::default();
+            let msg = run(config, state, client(&server), false, false, &cfg)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(msg.contains("can't write an id"), "{}", msg);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
     async fn mount_place(server: &MockServer, id: u64, body: serde_json::Value) {
         Mock::given(method("GET"))
             .and(path(format!("/cloud/v2/universes/1/places/{}", id)))
@@ -4454,7 +4741,7 @@ mod tests {
 
         let mut config = base_config();
         config.places = vec![place(Some(5), Some("Lobby"), Some(30))];
-        sync_places(1, &config, &client(&server), false)
+        sync_places(1, &config, &client(&server), false, Path::new("unused.yml"))
             .await
             .unwrap();
     }
@@ -4482,12 +4769,12 @@ mod tests {
             place(Some(5), Some("Lobby"), Some(30)),
             place(None, Some("Not here"), None),
         ];
-        sync_places(1, &config, &client(&server), false)
+        sync_places(1, &config, &client(&server), false, Path::new("unused.yml"))
             .await
             .unwrap();
 
         config.places = vec![place(Some(6), Some("New"), None)];
-        sync_places(1, &config, &client(&server), true)
+        sync_places(1, &config, &client(&server), true, Path::new("unused.yml"))
             .await
             .unwrap();
     }
@@ -4504,7 +4791,7 @@ mod tests {
 
         let mut config = base_config();
         config.places = vec![place(Some(5), Some("Lobby"), None)];
-        let msg = sync_places(1, &config, &client(&server), false)
+        let msg = sync_places(1, &config, &client(&server), false, Path::new("unused.yml"))
             .await
             .unwrap_err()
             .to_string();
@@ -4604,6 +4891,45 @@ mod tests {
         assert_eq!(parsed.universe.max_players, Some(12));
         assert_eq!(parsed.places[0].place_id, Some(777));
         assert_eq!(parsed.places[0].server_size, None);
+    }
+
+    // Every place Roblox lists comes in, and an entry waiting for its place
+    // takes the id instead of a second entry.
+    #[tokio::test]
+    async fn import_lists_every_place() {
+        let server = MockServer::start().await;
+        mount_universe(
+            &server,
+            Some("universes/1/places/777"),
+            json!({"data": []}),
+            vec![],
+            json!({"developerProducts": []}),
+            json!({"data": []}),
+        )
+        .await;
+        mount_place_list(&server, 1, &[(777, "Game"), (888, "Lobby"), (889, "Arena")]).await;
+        mount_place(&server, 777, json!({"displayName": "Game"})).await;
+        mount_place(&server, 888, json!({"displayName": "Lobby"})).await;
+        mount_place(&server, 889, json!({"displayName": "Arena"})).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("rblxsync.yml");
+        std::fs::write(
+            &cfg,
+            "universe:\n  id: 1\n  icon: icon.png\nplaces:\n  - name: lobby\n    create: true\n    file_path: lobby.rbxl\n",
+        )
+        .unwrap();
+        import(client(&server), &cfg, None, vec![], vec![])
+            .await
+            .unwrap();
+
+        let parsed = RblxSyncConfig::load(&cfg).unwrap();
+        let ids: Vec<_> = parsed.places.iter().map(|p| p.place_id).collect();
+        assert_eq!(ids, vec![Some(888), Some(777), Some(889)]);
+        assert_eq!(parsed.places[0].file_path, "lobby.rbxl");
+        assert_eq!(parsed.places[2].name.as_deref(), Some("Arena"));
+        assert_eq!(parsed.universe.icon.as_deref(), Some("icon.png"));
+        validate(&parsed).unwrap();
     }
 
     #[tokio::test]

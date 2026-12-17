@@ -65,9 +65,12 @@ config, run syncs safely, and wire the generated `Config.luau` into game code.
   suggest a second config file per universe; that is what this replaces.
 - **Places** take `name`, `description`, and `server_size`, synced on `run`
   through Open Cloud (only changed fields; Roblox refuses while the place is
-  open in Team Create). Places can't be created: each needs `place_id` (or
-  `ids.<name>`). The root place's name/description are the experience's, so set
-  them in `universe:` or on the root place, never both.
+  open in Team Create). Each needs `place_id` (or
+  `ids.<name>`), or `create: true` with a `name`: `run` then takes over a place
+  of that name or creates one, and writes the id back. A place can never be
+  deleted, so ask the user before adding `create: true`. The root place's
+  name/description are the experience's, so set them in `universe:` or on the
+  root place, never both.
 
 ## Golden rules
 
@@ -109,8 +112,7 @@ Run these steps when adding rblxsync to a codebase that doesn't have it yet.
    products, or badges already, do NOT hand-write them. Run
    `rblxsync import --universe-id <id>` to pull them into `rblxsync.yml` and the
    lock file with their real ids attached. Add `--badge-id <id>` for each
-   disabled badge (Roblox omits those from its listing) and `--place-id <id>`
-   for each place beyond the root one. Otherwise write a minimal
+   disabled badge (Roblox omits those from its listing). Every place comes in on its own. Otherwise write a minimal
    `rblxsync.yml`: only `universe.id` is required. Copy
    `assets/rblxsync.example.yml` and trim it to what the user actually needs.
 4. **Validate:** `rblxsync validate` (no API key / network needed).
@@ -156,7 +158,7 @@ For the full field-by-field schema, defaults, and every gotcha, read
 | `rblxsync run [--dry-run] [--allow-paid-badges]` | Sync universe settings + game passes, products, badges, place settings, thumbnails. Default command. Writes `rblxsync-lock.yml` (`rblxsync-lock.<env>.yml` with `--env`) and (if set) `Config.luau`. `--allow-paid-badges` lets badges past the day's free quota cost 100 Robux each. |
 | `rblxsync publish` | Publish `.rbxl` places where `publish: true`. Always publishes (no "save"). |
 | `rblxsync validate` | Parse + check the YAML (dup names, etc.). No API key, no network. |
-| `rblxsync import [--universe-id ID] [--place-id ID]... [--badge-id ID]...` | Pull a live experience into `rblxsync.yml` AND `rblxsync-lock.yml`, ids included. Use this to adopt rblxsync on an existing game. Remote wins on conflicts; the old config is backed up to `rblxsync.old.yml` first. Places come with name, description, server size. Icons and thumbnails are not imported (a `thumbnails` section carries over as is). Top level only: it refuses `--env` (use `run --env <name>`, which adopts by name). |
+| `rblxsync import [--universe-id ID] [--place-id ID]... [--badge-id ID]...` | Pull a live experience into `rblxsync.yml` AND `rblxsync-lock.yml`, ids included. Use this to adopt rblxsync on an existing game. Remote wins on conflicts; the old config is backed up to `rblxsync.old.yml` first. Every place comes with name, description, server size. Icons and thumbnails are not imported (a `thumbnails` section carries over as is). Top level only: it refuses `--env` (use `run --env <name>`, which adopts by name). |
 | `rblxsync export [-o PATH] [--lua]` | One-way snapshot of live resources to a flat Luau/Lua table. Read-only. NOT a config you can feed back in (use `import` for that), and NOT the same shape as `Config.luau`. |
 
 Full command reference, flags, the GitHub Action, environment variables, and
@@ -185,10 +187,10 @@ warning.
 ## Thumbnails
 
 `thumbnails.home_page` (up to 5; 2+ turn on Roblox's thumbnail personalization)
-lists image files in `assets_dir`. `thumbnails.game_page` fails `validate`: the
-game page endpoints an API key reaches are Roblox's localization API, which only
-manages translated sets and refuses the source language (the set everyone sees).
-Point the user at the Creator Hub for game page images.
+and `thumbnails.game_page` (the images at the top of the game's page, in order,
+up to 10, optional `alt_text`) list image files in `assets_dir`. `universe.icon`
+is the experience's icon. The icon and game page need the `asset` read and write
+scopes.
 
 - An image uploads only when its file is new or changed (SHA-256 vs the lock
   file). Renaming or moving a file doesn't re-upload it.

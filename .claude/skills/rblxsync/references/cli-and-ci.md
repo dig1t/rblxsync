@@ -49,7 +49,7 @@ into `rblxsync.yml` immediately. Icons re-upload only when their local SHA-256
 differs from the lock file; a new pass or product is created with its icon, and
 a new pass with a `price` is created on sale unless `is_for_sale: false`.
 Thumbnails upload only when an image is new or changed, and a changed or removed
-one has its old upload deleted. Thumbnails rblxsync didn't upload are left
+one has its old upload taken down. Thumbnails rblxsync didn't upload are left
 alone, and `home_page` updates the running personalization in place.
 
 - `--dry-run`: previews changes, makes **no** mutating HTTP calls, does **not**
@@ -64,7 +64,10 @@ alone, and `home_page` updates the running personalization in place.
   to the universe, scope `universe:write`). An unchanged private server price is
   never re-sent. A `genre:` is ignored with a warning.
 - Syncs place `name` / `description` / `server_size` (GET, then PATCH only the
-  changed fields; scope `universe.place:write`).
+  changed fields; scope `universe.place:write`). An entry with no id and
+  `create: true` first takes over a place of that name or creates one.
+- Sets `universe.icon` and `thumbnails.game_page` on the root place (scopes
+  `asset:read`, `asset:write`).
 - On success writes `rblxsync-lock.yml` (`rblxsync-lock.<env>.yml` with
   `--env`), and regenerates `Config.luau` if `output_path` is set.
 - A name match also writes its `id:` (or `ids.<env>`) into `rblxsync.yml`.
@@ -119,8 +122,8 @@ live game passes, products, and badges, or absorb a resource rblxsync doesn't
 know about yet.
 
 - `--universe-id` falls back to `universe.id` in an existing config if omitted.
-- `--place-id` is repeatable. The API key only auto-discovers the root place;
-  each extra place needs one flag.
+- `--place-id` is repeatable, and only needed when Roblox's place list can't be
+  read: every place is found on its own.
 - `--badge-id` is repeatable. Roblox's badge listing omits **disabled** badges,
   so a disabled badge can only be imported by id. Without it, a config naming a
   disabled badge will create a duplicate.
@@ -131,8 +134,8 @@ know about yet.
   `environments` and each entry's `ids` are kept.
 - An existing `rblxsync.yml` is backed up to `rblxsync.old.yml` first (then
   `rblxsync.old1.yml`, `.old2.yml`, ...).
-- Icons and thumbnails are not imported. An existing `thumbnails` section and
-  its lock entries carry over unchanged.
+- Icons and thumbnails are not imported. An existing `universe.icon` and
+  `thumbnails` section and their lock entries carry over unchanged.
 
 ## Environment variables
 
@@ -161,7 +164,8 @@ instead of Open Cloud.
 | Developer Products | read + write | `developer-products/v2/universes/{uid}/developer-products` |
 | Badges | read + create/manage | list and free quota via `badges.roblox.com`; create/update/icon via legacy `legacy-badges` / `legacy-publish` |
 | Places | read + write (`universe.place:write`) | Settings, and the experience's name / description / server size on the root place: `GET`/`PATCH /cloud/v2/universes/{uid}/places/{placeId}?updateMask=...`; publish (`universe-places:write`): `POST /universes/v1/{uid}/places/{placeId}/versions?versionType=Published` |
-| Game page thumbnails | none | Not synced: the localization endpoints only manage translated sets and refuse the source language (error 26). `thumbnails.game_page` fails `validate`. |
+| Creating and listing places | `universe.place:write` to create | `POST /universes/v1/user/universes/{uid}/places` (experimental); list via `develop.roblox.com/v1/universes/{uid}/places` (no auth) |
+| Experience icon, game page thumbnails | `asset:read` + `asset:write` | `GET`/`PATCH /assets/v1/assets/{rootPlaceId}` (`icon`, `previews`); `POST /assets/v1/assets` per new image |
 | Home page thumbnails | `universe.thumbnail:read` + `universe.thumbnail:write` | `thumbnail-personalization-api/v1/universes/{uid}/thumbnails` and `.../personalization` (experimental) |
 
 `429` responses are retried up to 3 times honoring `Retry-After`.

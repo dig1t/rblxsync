@@ -72,15 +72,12 @@ Don't retype everything. Pull it down instead:
 rblxsync import --universe-id 123456789
 ```
 
-This writes a `rblxsync.yml` from whatever is already on Roblox. Your old config gets saved as `rblxsync.old.yml` first, so nothing is lost. Places come in with their names and server sizes.
+This writes a `rblxsync.yml` from whatever is already on Roblox. Your old config gets saved as `rblxsync.old.yml` first, so nothing is lost. Every place comes in with its name and server size.
 
-Two things it can't see on its own:
-
-- **Extra places.** Roblox only tells the API about your starting place. Add the rest with `--place-id 987654321`, once per place.
-- **Disabled badges.** Roblox leaves them out of the list. Pull each one in with `--badge-id 111222333`.
+The one thing it can't see is **disabled badges**, because Roblox leaves them out of the list. Pull each one in by ID:
 
 ```bash
-rblxsync import --universe-id 123456789 --place-id 987654321 --badge-id 111222333
+rblxsync import --universe-id 123456789 --badge-id 111222333
 ```
 
 ## Getting the IDs into your game code
@@ -255,13 +252,19 @@ Icons work the same way, using a checksum. rblxsync only re-uploads an icon when
 Thumbnails use the checksum too:
 
 ```yaml
+universe:
+  icon: "icon.png"      # the game's icon
+
 thumbnails:
+  game_page:            # the images at the top of the game's page, in order
+    - image: "thumbnails/lobby.png"
+      alt_text: "Players waiting in the lobby"
   home_page:            # home page tiles; two or more turn on personalization
     - image: "thumbnails/home_a.png"
     - image: "thumbnails/home_b.png"
 ```
 
-A new or changed image gets uploaded and the old upload deleted. The home page's running personalization gets updated in place, so it keeps its statistics.
+A new or changed image gets uploaded and the old one taken down. The home page's running personalization gets updated in place, so it keeps its statistics.
 
 ## `rblxsync-lock.yml`
 

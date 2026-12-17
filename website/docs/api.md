@@ -52,9 +52,9 @@ With `--env <name>`, the ID in play is the entry's `ids.<name>` instead of `id`,
 
 That write-back is a surgical line insert. Your comments and formatting survive it, and it happens the instant the resource is created or matched rather than at the end of the run. If a later step fails, the ID is already saved and the next run adopts it instead of making a second copy. The lock file is saved after every change as well, and a run that stops on an error still writes `Config.luau`, so rerunning picks up where it stopped.
 
-**Places** can't be created through the API, so a place is only synced when it has an ID in the universe being synced (`place_id`, or `ids.<name>` with `--env`); otherwise it's skipped with a warning. A place's `name`, `description`, and `server_size` go out through Open Cloud. rblxsync reads the place first and sends only the fields that differ, because Roblox refuses any place update while the place is open in Team Create. The root place's name, description, and server size are the experience's: if the root place sets one that `universe:` sets too, the run stops before changing anything.
+**Places** are synced when they have an ID in the universe being synced (`place_id`, or `ids.<name>` with `--env`). One without an ID is skipped with a warning, unless its entry says `create: true`: then a place of the same name that no other entry lists is taken over, or a new one is made from Roblox's Baseplate, and the ID is written into the entry. It's opt-in because Roblox has no way to delete a place. For the same reason, a run stops before changing anything if it couldn't write the ID into that entry (one written as `{ ... }` on one line, say). A place's `name`, `description`, and `server_size` go out through Open Cloud. rblxsync reads the place first and sends only the fields that differ, because Roblox refuses any place update while the place is open in Team Create. The root place's name, description, and server size are the experience's: if the root place sets one that `universe:` sets too, the run stops before changing anything.
 
-**Icons** are only re-uploaded when the SHA-256 of the local file differs from the hash in the lock file. The icon file goes out in the same request that creates or updates the game pass or developer product.
+**Icons** are only re-uploaded when the SHA-256 of the local file differs from the hash in the lock file. The icon file goes out in the same request that creates or updates the game pass or developer product. The experience's own icon (`universe.icon`) is uploaded as an Open Use image owned by whoever owns the experience, then set on the root place. If someone changes it in the Creator Hub, the next run sets yours again without another upload.
 
 **Badge cost.** Roblox gives each game 5 free badges per day (GMT), then charges 100 Robux a badge. When a run would create badges, it first reads how many free ones are left today and prints it. Badges past that count need `--allow-paid-badges`, or the run stops before changing anything. Each create sends the cost rblxsync expects (`expectedCost`, 0 while free ones last), and Roblox refuses, without charging, a badge whose real cost is different.
 
@@ -96,18 +96,18 @@ Pulls an existing experience down into `rblxsync.yml` and `rblxsync-lock.yml`. U
 | Flag | Repeatable | What it does |
 | --- | --- | --- |
 | `--universe-id <id>` | No | Which universe to import. Falls back to `universe.id` in an existing config. |
-| `--place-id <id>` | Yes | An extra place to import. The API key only auto-discovers the root place, so pass one flag per additional place. |
+| `--place-id <id>` | Yes | A place to import by ID. Every place is found on its own, so you only need this if Roblox's place list can't be read (a run warns you). |
 | `--badge-id <id>` | Yes | A badge to import by ID. Roblox's badge list leaves out **disabled** badges, so this is the only way to pull those in. |
 
 **Remote wins.** Where a value exists both locally and on Roblox, the Roblox value overwrites yours. That includes `playable_devices`, `private_server_cost`, and `max_players` when your config sets them; when it doesn't, they stay out, so import never starts managing a setting you left alone. Entries that only exist locally are kept. Lock file entries for resources that no longer exist are dropped.
 
-**Places** come in with their `name`, `description` (when it isn't empty), and `server_size`. The root place gets only `server_size`, or nothing when `universe.max_players` is set, since that's where its size goes: its name, description, and server size are the experience's. A place already in your config keeps its `file_path`, `publish`, and `ids`.
+**Places** all come in, with their `name`, `description` (when it isn't empty), and `server_size`. The root place gets only `server_size`, or nothing when `universe.max_players` is set, since that's where its size goes: its name, description, and server size are the experience's. A place already in your config keeps its `file_path`, `publish`, and `ids`, and an entry that has no `place_id` yet gets the ID of the place with its name.
 
 **Environments** are kept as they are, and so is each entry's `ids`. `import` reads the top-level universe only, and refuses `--env`: an environment's names and prices would overwrite the entries every environment shares. To link a dev copy that already has the same items, run `rblxsync run --env dev`. It matches them by name, updates them to match the config, and writes each ID into `ids:`.
 
 Before writing, your existing `rblxsync.yml` is renamed to `rblxsync.old.yml`, then `rblxsync.old1.yml`, `.old2.yml` and so on if that name is taken. Nothing is overwritten without a backup.
 
-Icons and thumbnails are not imported. A `thumbnails` section and its lock entries carry over unchanged.
+Icons and thumbnails are not imported. `universe.icon`, the `thumbnails` section, and their lock entries carry over unchanged.
 
 ### `validate`
 
@@ -122,8 +122,8 @@ Checks the config without contacting Roblox. It does **not** need `ROBLOX_API_KE
 3. No two game passes, developer products, or badges share a name (ignoring capitals).
 4. Every environment sets its own `universe.id`, different from the top level's and every other environment's, and lists no entries of its own.
 5. Every key in an entry's `ids` is an environment.
-6. Every place has a `place_id` or `ids`, and a place with `publish: true` has a `file_path`.
-7. `thumbnails.game_page` isn't set, and `thumbnails.home_page` has at most 5 images and no `alt_text`.
+6. Every place has a `place_id`, `ids`, or `create: true` with a `name` no other such entry uses, and a place with `publish: true` has a `file_path`.
+7. `thumbnails.game_page` has at most 10 images, and `thumbnails.home_page` at most 5 and no `alt_text`.
 
 With `--env <name>`, it also checks that the environment exists and resolves. Exits `1` on failure, logs `Config file is valid.` on success.
 
@@ -186,6 +186,7 @@ The config is `rblxsync.yml` unless `--config` says otherwise.
 | `id` | number | **Yes** | Universe ID. |
 | `name` | string | No | Experience name. Set on the root place. |
 | `description` | string | No | Experience description. Set on the root place. |
+| `icon` | string | No | The experience's icon: a square image inside `assets_dir` (Roblox recommends 512×512). Leave it out and rblxsync doesn't touch the icon. |
 | `playable_devices` | list of string | No | Any of `computer`, `phone`, `tablet`, `console`, `vr`. Listed devices are turned on, the rest off. An unknown name or an empty list fails validation. |
 | `max_players` | number | No | The root place's server size. |
 | `private_server_cost` | see below | No | Private server pricing. |
@@ -274,13 +275,14 @@ Roblox cannot list disabled badges. If a disabled badge already exists and your 
 
 | Field | Type | Required | Default | What it is |
 | --- | --- | --- | --- | --- |
-| `place_id` | number | No | | The place in the top-level universe. A different number from `universe.id`, and you can find it in Studio with `print(game.PlaceId)`. A place needs this or `ids`. |
+| `place_id` | number | No | | The place in the top-level universe. A different number from `universe.id`, and you can find it in Studio with `print(game.PlaceId)`. A place needs this, `ids`, or `create: true`. |
 | `ids` | map of name to number | No | | The same place's ID in each environment. |
 | `name` | string | No | | The place's name. |
 | `description` | string | No | | The place's description. |
 | `server_size` | number | No | | The most players one server of this place holds. |
 | `file_path` | string | No | | Path to a `.rbxl` or `.rbxlx` file. Needed with `publish: true`. |
 | `publish` | boolean | No | `false` | Only `true` places are touched by `rblxsync publish`. |
+| `create` | boolean | No | `false` | Lets `run` add the place to a universe it has no ID in, starting from Roblox's Baseplate. Needs `name`. A place can't be deleted afterwards. |
 
 `run` syncs `name`, `description`, and `server_size`, and leaves out the ones you don't set. The root place's name, description, and server size are the experience's own, so set each in one spot only: under `universe:` (`name`, `description`, `max_players`) or on the root place here. A run stops if both set the same one.
 
@@ -288,25 +290,26 @@ Roblox cannot list disabled badges. If a disabled badge already exists and your 
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
+| `game_page` | list | No | The images at the top of the game's page, in order. Up to 10, counting the images and videos already there that rblxsync didn't upload. |
 | `home_page` | list | No | The tiles players see on the Roblox home page. Up to 5. Two or more turn on thumbnail personalization, which shows each player the one they're most likely to click. |
-
-`game_page` isn't supported, and a config that sets it fails `validate`. The game page endpoints an API key can use belong to Roblox's localization API: they manage translated thumbnail sets (one per language) and refuse the experience's source language, whose set is the one every player without a translation sees. Upload the game page images in the Creator Hub.
 
 Each entry:
 
 | Field | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `image` | string | **Yes** | Image file inside `assets_dir`: `.png`, `.jpg`, `.gif`, `.tga`, or `.bmp`. |
+| `alt_text` | string | No | `game_page` only. Left out, the alt text set in the Creator Hub stays. |
 
 How a run treats them:
 
 - An image is uploaded when its file is new or has changed, checked by SHA-256 against the lock file. Moving or renaming a file doesn't upload it again.
-- A thumbnail rblxsync uploaded is deleted once you remove its entry or change its file. Deleted one in the Creator Hub? The next run uploads it again.
-- Thumbnails rblxsync didn't upload are never deleted.
+- Once you remove an entry or change its file, the old `game_page` image leaves the page and the old `home_page` upload is deleted. Took one off in the Creator Hub? The next run puts it back.
+- Thumbnails rblxsync didn't upload are never removed. On the game page they stay after yours, with their alt text.
+- Game page images are uploaded as Open Use images owned by whoever owns the experience, the only kind Roblox accepts there. Taking one off the page doesn't delete the image itself.
 - `home_page` updates the personalization Roblox is running, which keeps its statistics, or starts one if none is running. Home page thumbnails it stops serving are only deleted if rblxsync uploaded them.
 - A missing or empty list leaves that set alone. Removing the whole list deletes nothing.
 - An [environment](#environments) gets the same images in its own universe, tracked in its own lock file. Give it its own `thumbnails`, or `thumbnails: null` to leave its thumbnails alone.
-- Roblox moderates every image. A rejected image, or a home page one flagged as spam, gets a warning on each run until you replace the file.
+- Roblox moderates every image. A rejected home page image, or one flagged as spam, gets a warning on each run until you replace the file. A rejected game page image or icon stops the run.
 
 Roblox recommends 16:9 images, ideally 1920×1080, and home page images under 3 MB.
 
@@ -597,7 +600,8 @@ The API key needs these scopes:
 | Developer products | read + write | `GET`/`POST`/`PATCH .../developer-products/v2/universes/{uid}/developer-products` |
 | Badges | read + create/manage | List via `badges.roblox.com/v1/universes/{uid}/badges` and the free quota via `.../free-badges-quota` (no auth); create, update, and icon through the legacy `legacy-badges` / `legacy-publish` endpoints |
 | Places | read + write (`universe.place:write`) | Settings, and the experience's name, description, and server size on the root place: `GET` then `PATCH /cloud/v2/universes/{uid}/places/{placeId}?updateMask=...`. Publish (`universe-places:write`): `POST /universes/v1/{uid}/places/{placeId}/versions?versionType=Published`, the file as `application/octet-stream` (`.rbxl`) or `application/xml` (`.rbxlx`) |
-| Game page thumbnails | none | Not synced. The `legacy-game-internationalization/v1/game-thumbnails/...` endpoints (`legacy-universe:manage`) only manage translated sets and refuse the source language (error 26), and no API-key endpoint reaches the source-language set. A config with `thumbnails.game_page` fails `validate`. |
+| Creating and listing places | `universe.place:write` to create | Create: `POST /universes/v1/user/universes/{uid}/places`. List: `GET develop.roblox.com/v1/universes/{uid}/places` (no auth) |
+| Experience icon, game page thumbnails | `asset:read` + `asset:write` | `GET` and `PATCH /assets/v1/assets/{rootPlaceId}` with the `icon` or `previews` field, and `POST /assets/v1/assets` for each new image |
 | Home page thumbnails | `universe.thumbnail:read` + `universe.thumbnail:write` | `thumbnail-personalization-api/v1/universes/{uid}/thumbnails` to list, upload (then polled at `.../thumbnails/uploads/status`), and delete; `.../personalization` to read, create, and update. Roblox marks this API experimental |
 
 A `429` (too many requests) is retried up to 3 times, waiting as long as the `Retry-After` header says.

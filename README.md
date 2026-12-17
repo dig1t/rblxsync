@@ -71,9 +71,10 @@ experience, and tick the operations:
 | `legacy-universe.badge` | `write`, `manage-and-spend-robux` | Updating and creating badges (`manage-and-spend-robux` is required even for free ones) |
 | `legacy-badge` | `manage` | Badge icons |
 | `universe` | `write` | Universe settings: devices and private servers |
-| `universe.place` | `write` | Place name, description, and server size |
+| `universe.place` | `write` | Place name, description, and server size, and creating places |
 | `universe-places` | `write` | `rblxsync publish` |
 | `universe.thumbnail` | `read`, `write` | Home page thumbnails |
+| `asset` | `read`, `write` | The game's icon and game page thumbnails |
 
 Then, under **Accepted IP Addresses**, add `0.0.0.0/0` (or your own IP) and
 save. Copy the key; Roblox only shows it once.
@@ -187,15 +188,12 @@ Don't retype everything. Pull it down instead:
 rblxsync import --universe-id 123456789
 ```
 
-This writes a `rblxsync.yml` from whatever is already on Roblox. Your old config gets saved as `rblxsync.old.yml` first, so nothing is lost. Places come in with their names and server sizes. Devices, the private server price, and `max_players` are refreshed from Roblox when your config already sets them, so a run right after an import won't undo a change made in the Creator Hub.
+This writes a `rblxsync.yml` from whatever is already on Roblox. Your old config gets saved as `rblxsync.old.yml` first, so nothing is lost. Every place comes in with its name and server size. Devices, the private server price, and `max_players` are refreshed from Roblox when your config already sets them, so a run right after an import won't undo a change made in the Creator Hub.
 
-Two things it can't see on its own:
-
-- **Extra places.** Roblox only tells the API about your starting place. Add the rest with `--place-id 987654321`, once per place.
-- **Disabled badges.** Roblox leaves them out of the list. Pull each one in with `--badge-id 111222333`.
+The one thing it can't see is **disabled badges**, because Roblox leaves them out of the list. Pull each one in by ID:
 
 ```bash
-rblxsync import --universe-id 123456789 --place-id 987654321 --badge-id 111222333
+rblxsync import --universe-id 123456789 --badge-id 111222333
 ```
 
 ## Getting the IDs into your game code
@@ -410,7 +408,7 @@ Only `universe.id` is required. Everything else is optional.
 | `developer_products` | One entry per developer product. `price` is required here. |
 | `badges` | One entry per badge. New badges are free up to 5 a day, then cost **100 Robux** each. |
 | `places` | Your places: name, description, players per server, and the file `rblxsync publish` uploads. |
-| `thumbnails` | Images for your home page tiles (up to 5). |
+| `thumbnails` | Images for your game page (up to 10) and home page tiles (up to 5). |
 | `environments` | Other copies of the game, like a dev universe. See [A dev copy of your game](#a-dev-copy-of-your-game). |
 | `assets_dir` | Folder your icon and thumbnail images live in. Defaults to `assets`. |
 | `badge_payment_source` | `"user"` or `"group"`. Needed to create badges. The wallet a paid badge comes out of. |
@@ -430,20 +428,26 @@ With `--env dev`, the ID it uses and writes is the entry's `ids: { dev: ... }`.
 
 That write-back happens the moment the resource is created or found, not at the end. So even if the next step crashes, the ID is safe and the next run picks up where you left off instead of making a duplicate. The lock file is saved after every change too, and a run that stops on an error still writes `Config.luau`.
 
-Places can't be created through the API, so a place needs its ID in the config. rblxsync reads each place first and only sends the settings that changed.
+Places work a little differently, because Roblox can't delete one. A place with no ID is skipped unless you write `create: true` on it. Then rblxsync makes it (or takes over one that already has that name) and writes the ID back. It reads each place first and only sends the settings that changed.
 
 Icons work the same way, using a checksum. rblxsync only re-uploads an icon when the file on your disk actually changed. A pass or product gets its icon in the same call that creates or updates it.
 
 Thumbnails use the checksum too:
 
 ```yaml
+universe:
+  icon: "icon.png"      # the game's icon
+
 thumbnails:
+  game_page:            # the images at the top of the game's page, in order
+    - image: "thumbnails/lobby.png"
+      alt_text: "Players waiting in the lobby"
   home_page:            # home page tiles; two or more turn on personalization
     - image: "thumbnails/home_a.png"
     - image: "thumbnails/home_b.png"
 ```
 
-A new or changed image gets uploaded and the old upload deleted. The home page's running personalization gets updated in place, so it keeps its statistics.
+A new or changed image gets uploaded and the old one taken down. The home page's running personalization gets updated in place, so it keeps its statistics.
 
 ## Things that will trip you up
 
@@ -459,11 +463,9 @@ A new or changed image gets uploaded and the old upload deleted. The home page's
 
 **`is_active` on developer products does nothing.** rblxsync reads it and ignores it. Game pass `is_for_sale` does work, and a new pass with a price goes on sale unless you set `is_for_sale: false`.
 
-**rblxsync only deletes thumbnails it uploaded.** Delete the others in the Creator Hub if you don't want them. Leaving out the `thumbnails` section entirely leaves your thumbnails alone.
+**rblxsync only takes down thumbnails it uploaded.** Delete the others in the Creator Hub if you don't want them. On the game page they stay after yours, videos included, and count toward the 10 it can hold. Leaving out the `thumbnails` section entirely leaves your thumbnails alone.
 
-**The images at the top of your game's page aren't synced.** Roblox only lets an API key change translated copies of them (one set per language), never the set everyone sees, so upload those in the Creator Hub. A `thumbnails.game_page` in your config fails `validate`.
-
-**Home page thumbnails use an API Roblox calls experimental.** If Roblox changes it, `home_page` can break before the rest of rblxsync does.
+**Home page thumbnails and creating places use APIs Roblox calls experimental.** If Roblox changes one, that part can break before the rest of rblxsync does.
 
 **Run rblxsync from your project's root.** `assets_dir`, `output_path`, and each place's `file_path` are relative to the folder you run it from. The lock file always sits next to the config.
 

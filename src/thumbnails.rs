@@ -1,11 +1,13 @@
-//! Experience thumbnails: the game page carousel and the home page tiles.
+//! Experience images: the icon, the game page carousel and the home page tiles.
 //!
 //! Each configured image is paired with an earlier upload of the same bytes
 //! (the lock file keeps each upload's SHA-256), so only new and edited images
-//! are uploaded, and an upload that drops out of the config is deleted.
-//! Thumbnails rblxsync didn't upload are never deleted.
+//! are uploaded. An upload that drops out of the config leaves the page it was
+//! on. Thumbnails rblxsync didn't upload always stay.
 
-use crate::api::{GamePageThumbnail, HomePageThumbnail, PersonalizedConfig, RobloxClient};
+use crate::api::{
+    root_place_id, GamePageThumbnail, HomePageThumbnail, PersonalizedConfig, RobloxClient,
+};
 use crate::commands::{calculate_file_hash, read_icon};
 use crate::config::{RblxSyncConfig, ThumbnailConfig, ThumbnailsConfig};
 use crate::state::{SyncState, ThumbnailState};
@@ -21,14 +23,6 @@ const HOME_PAGE_MAX: usize = 5;
 
 /// Checks that need no files or network.
 pub fn validate(thumbnails: &ThumbnailsConfig) -> Result<()> {
-    // The game page endpoints an API key reaches are Roblox's localization
-    // API: they manage translated sets and refuse the source language (code
-    // 26), whose set is the carousel every player without a translation sees.
-    if !thumbnails.game_page.is_empty() {
-        return Err(anyhow!(
-            "thumbnails.game_page can't be synced: an API key can only change translated game page thumbnails, not the set everyone sees. Upload those images in the Creator Hub and remove thumbnails.game_page"
-        ));
-    }
     if thumbnails.game_page.len() > GAME_PAGE_MAX {
         return Err(anyhow!(
             "thumbnails.game_page lists {} images; a game page shows at most {}",
@@ -56,13 +50,12 @@ pub fn validate(thumbnails: &ThumbnailsConfig) -> Result<()> {
 pub fn missing_images(config: &RblxSyncConfig) -> Vec<String> {
     let assets_dir = Path::new(&config.assets_dir);
     let wanted = &config.thumbnails;
-    wanted
-        .game_page
-        .iter()
-        .chain(&wanted.home_page)
-        .map(|t| assets_dir.join(&t.image))
-        .filter(|path| !path.is_file())
-        .map(|path| format!("Thumbnail image not found at {}", path.display()))
+    let thumbnails = wanted.game_page.iter().chain(&wanted.home_page);
+    (config.universe.icon.iter())
+        .map(|icon| ("Experience icon", assets_dir.join(icon)))
+        .chain(thumbnails.map(|t| ("Thumbnail image", assets_dir.join(&t.image))))
+        .filter(|(_, path)| !path.is_file())
+        .map(|(kind, path)| format!("{} not found at {}", kind, path.display()))
         .collect()
 }
 
@@ -74,15 +67,46 @@ struct Slot<Id> {
     id: Option<Id>,
 }
 
+/// The icon and the game page both live on the root place, and their images
+/// belong to whoever owns the experience.
+#[derive(Clone)]
+struct PlaceTarget {
+    root_place: u64,
+    /// `users/<id>` or `groups/<id>`.
+    owner: String,
+}
+
+impl PlaceTarget {
+    fn new(universe: &serde_json::Value) -> Result<Self> {
+        let owner = universe["group"]
+            .as_str()
+            .or_else(|| universe["user"].as_str())
+            .ok_or_else(|| anyhow!("The universe resource names no owner"))?;
+        Ok(Self {
+            root_place: root_place_id(universe)?,
+            owner: owner.to_string(),
+        })
+    }
+}
+
+struct IconPlan {
+    /// `None` when a dry run couldn't read it.
+    target: Option<PlaceTarget>,
+    slot: Slot<u64>,
+    /// The image Roblox shows now, when known.
+    current: Option<u64>,
+}
+
 struct GamePagePlan {
-    language: String,
+    /// `None` when a dry run couldn't read it.
+    target: Option<PlaceTarget>,
     slots: Vec<Slot<u64>>,
     /// Uploads that dropped out: a removed entry, or a file that changed.
     stale: Vec<ThumbnailState<u64>>,
     /// The page as Roblox shows it now. `None` when a dry run couldn't read it.
     page: Option<Vec<GamePageThumbnail>>,
-    /// Images on the page rblxsync didn't upload, in page order.
-    unmanaged: Vec<u64>,
+    /// Images and videos on the page rblxsync didn't upload, in page order.
+    unmanaged: Vec<GamePageThumbnail>,
 }
 
 struct HomePagePlan {
@@ -100,6 +124,7 @@ pub struct ThumbnailPlan {
     dry_run: bool,
     /// The run's environment, whose lock file each change is saved to.
     env: Option<String>,
+    icon: Option<IconPlan>,
     game_page: Option<GamePagePlan>,
     home_page: Option<HomePagePlan>,
 }
@@ -118,43 +143,70 @@ pub async fn plan(
     let wanted = &config.thumbnails;
     let locked = &state.thumbnails;
 
+    let mut target = None;
+    let mut images = None;
+    if config.universe.icon.is_some() || !wanted.game_page.is_empty() {
+        target = readable(
+            client
+                .get_universe(universe_id)
+                .await
+                .and_then(|universe| PlaceTarget::new(&universe)),
+            dry_run,
+            "the experience",
+        )?;
+        if let Some(target) = &target {
+            images = readable(
+                client.get_place_images(target.root_place).await,
+                dry_run,
+                "the experience's icon and game page",
+            )?;
+        }
+    }
+
+    // An image asset outlives its place on the page, so one taken off in the
+    // Creator Hub goes back without another upload.
+    let uploaded = |_: &u64| true;
+    let icon = match &config.universe.icon {
+        None => None,
+        Some(image) => {
+            let entry = ThumbnailConfig {
+                image: image.clone(),
+                alt_text: None,
+            };
+            let (mut slots, _) =
+                pair(&assets_dir, &[entry], locked.icon.as_slice(), uploaded).await?;
+            Some(IconPlan {
+                target: target.clone(),
+                slot: slots.remove(0),
+                current: images.as_ref().and_then(|i| i.icon),
+            })
+        }
+    };
+
     let game_page = if wanted.game_page.is_empty() {
         None
     } else {
-        let language = readable(
-            client.get_source_language(universe_id).await,
-            dry_run,
-            "the source language",
-        )?
-        .unwrap_or_else(|| "en".to_string());
-        let page = readable(
-            client
-                .list_game_page_thumbnails(universe_id, &language)
-                .await,
-            dry_run,
-            "the game page thumbnails",
-        )?;
-        let on_page = |id: &u64| page.as_ref().is_none_or(|p| p.iter().any(|t| t.id == *id));
+        let page = images.map(|i| i.previews);
         let (slots, stale) =
-            pair(&assets_dir, &wanted.game_page, &locked.game_page, on_page).await?;
-        let unmanaged: Vec<u64> = page
+            pair(&assets_dir, &wanted.game_page, &locked.game_page, uploaded).await?;
+        let unmanaged: Vec<GamePageThumbnail> = page
             .iter()
             .flatten()
-            .map(|t| t.id)
-            .filter(|id| !locked.game_page.iter().any(|l| l.id == *id))
+            .filter(|t| !locked.game_page.iter().any(|l| l.id == t.id))
+            .cloned()
             .collect();
         if slots.len() + unmanaged.len() > GAME_PAGE_MAX {
             return Err(anyhow!(
-                "The game page holds at most {} images, and this run would leave {}: {} from rblxsync.yml plus {} rblxsync didn't upload ({:?}). Delete some in the Creator Hub or list fewer under thumbnails.game_page. No changes were made.",
+                "The game page holds at most {} images and videos, and this run would leave {}: {} from rblxsync.yml plus {} rblxsync didn't upload ({:?}). Delete some in the Creator Hub or list fewer under thumbnails.game_page. No changes were made.",
                 GAME_PAGE_MAX,
                 slots.len() + unmanaged.len(),
                 slots.len(),
                 unmanaged.len(),
-                unmanaged
+                unmanaged.iter().map(|t| t.id).collect::<Vec<_>>()
             ));
         }
         Some(GamePagePlan {
-            language,
+            target,
             slots,
             stale,
             page,
@@ -196,6 +248,7 @@ pub async fn plan(
         assets_dir,
         dry_run,
         env: config.env.clone(),
+        icon,
         game_page,
         home_page,
     })
@@ -253,6 +306,9 @@ impl ThumbnailPlan {
         client: &RobloxClient,
         lock_dir: &Path,
     ) -> Result<()> {
+        if let Some(plan) = self.icon.take() {
+            self.apply_icon(plan, state, client, lock_dir).await?;
+        }
         if let Some(plan) = self.game_page.take() {
             self.apply_game_page(plan, state, client, lock_dir).await?;
         }
@@ -262,6 +318,52 @@ impl ThumbnailPlan {
         Ok(())
     }
 
+    async fn apply_icon(
+        &self,
+        plan: IconPlan,
+        state: &mut SyncState,
+        client: &RobloxClient,
+        lock_dir: &Path,
+    ) -> Result<()> {
+        info!("Syncing Experience Icon...");
+        let IconPlan {
+            target,
+            slot,
+            current,
+        } = plan;
+        if slot.id.is_some() && (current == slot.id || (self.dry_run && current.is_none())) {
+            info!("  [SKIP] Icon '{}' - no changes detected", slot.image);
+            return Ok(());
+        }
+        let (false, Some(target)) = (self.dry_run, target) else {
+            info!("  [UPDATE] Icon '{}' - would set", slot.image);
+            return Ok(());
+        };
+        let id = match slot.id {
+            Some(id) => id,
+            None => {
+                let image = read_icon(&self.assets_dir.join(&slot.image)).await?;
+                let id = client
+                    .upload_image(&target.owner, &slot.image, image)
+                    .await
+                    .with_context(|| format!("Failed to upload the icon '{}'", slot.image))?;
+                state.thumbnails.icon = Some(ThumbnailState {
+                    image: slot.image.clone(),
+                    id,
+                    hash: slot.hash,
+                });
+                state.save(lock_dir, self.env.as_deref())?;
+                id
+            }
+        };
+        client.set_place_icon(target.root_place, id).await?;
+        info!("  [UPDATED] Icon '{}' (ID: {})", slot.image, id);
+        Ok(())
+    }
+
+    /// Uploads what's missing, then replaces the page's list in one call. An
+    /// upload that dropped out leaves the page by not being in that list; its
+    /// image asset stays on Roblox, which has no API to delete one.
     async fn apply_game_page(
         &self,
         plan: GamePagePlan,
@@ -271,62 +373,27 @@ impl ThumbnailPlan {
     ) -> Result<()> {
         info!("Syncing Game Page Thumbnails...");
         let GamePagePlan {
-            language,
+            target,
             mut slots,
             stale,
             page,
             unmanaged,
         } = plan;
-        let (universe_id, dry_run) = (self.universe_id, self.dry_run);
-        let on_page = |id: u64| page.as_ref().is_none_or(|p| p.iter().any(|t| t.id == id));
-        // The page's order as this run changes it. `None` is an upload a dry
-        // run skipped.
-        let mut order: Vec<Option<u64>> = page.iter().flatten().map(|t| Some(t.id)).collect();
-
-        // Delete first, so new uploads fit under the cap.
-        let mut deleted = 0;
-        for old in &stale {
-            if on_page(old.id) {
-                if dry_run {
-                    info!(
-                        "  [DELETE] Game page thumbnail {} (from '{}') - would delete",
-                        old.id, old.image
-                    );
-                } else {
-                    client
-                        .delete_game_page_thumbnail(universe_id, &language, old.id)
-                        .await
-                        .with_context(|| {
-                            format!("Failed to delete game page thumbnail {}", old.id)
-                        })?;
-                    info!(
-                        "  [DELETED] Game page thumbnail {} (from '{}')",
-                        old.id, old.image
-                    );
-                }
-                deleted += 1;
-                order.retain(|id| *id != Some(old.id));
-            }
-            if !dry_run {
-                state.thumbnails.game_page.retain(|t| t.id != old.id);
-                state.save(lock_dir, self.env.as_deref())?;
-            }
-        }
+        let on_page = |id: u64| page.iter().flatten().find(|t| t.id == id);
 
         let mut uploaded = 0;
         for slot in slots.iter_mut().filter(|s| s.id.is_none()) {
             uploaded += 1;
-            if dry_run {
+            let (false, Some(target)) = (self.dry_run, &target) else {
                 info!(
                     "  [UPLOAD] Game page thumbnail '{}' - would upload",
                     slot.image
                 );
-                order.push(None);
                 continue;
-            }
+            };
             let image = read_icon(&self.assets_dir.join(&slot.image)).await?;
             let id = client
-                .upload_game_page_thumbnail(universe_id, &language, image)
+                .upload_image(&target.owner, &slot.image, image)
                 .await
                 .with_context(|| {
                     format!("Failed to upload game page thumbnail '{}'", slot.image)
@@ -336,7 +403,6 @@ impl ThumbnailPlan {
                 slot.image, id
             );
             slot.id = Some(id);
-            order.push(Some(id));
             state.thumbnails.game_page.push(ThumbnailState {
                 image: slot.image.clone(),
                 id,
@@ -345,62 +411,44 @@ impl ThumbnailPlan {
             state.save(lock_dir, self.env.as_deref())?;
         }
 
-        for slot in &slots {
-            let Some(want) = &slot.alt_text else {
-                continue;
-            };
-            let have = page
-                .iter()
-                .flatten()
-                .find(|t| Some(t.id) == slot.id)
-                .map_or("", |t| t.alt_text.as_str());
-            if want == have {
-                continue;
-            }
-            match slot.id {
-                Some(id) if !dry_run => {
-                    client
-                        .set_game_page_thumbnail_alt_text(universe_id, &language, id, want)
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "Failed to set the alt text of game page thumbnail '{}'",
-                                slot.image
-                            )
-                        })?;
-                    info!(
-                        "  [UPDATED] Game page thumbnail '{}' (ID: {}) - alt text",
-                        slot.image, id
-                    );
-                }
-                _ => info!(
-                    "  [UPDATE] Game page thumbnail '{}' - would set alt text",
-                    slot.image
-                ),
-            }
+        let mut removed = 0;
+        for old in stale.iter().filter(|old| on_page(old.id).is_some()) {
+            removed += 1;
+            info!(
+                "  [REMOVE] Game page thumbnail {} (from '{}')",
+                old.id, old.image
+            );
         }
 
-        // The configured images in config order, then the ones rblxsync
-        // didn't upload. Where Roblox puts a new upload isn't documented, so
-        // any upload sends the order too.
-        let want: Vec<Option<u64>> = slots
+        // The configured images in config order, then everything else the
+        // page has. An entry without alt text keeps what Roblox has.
+        let want: Vec<GamePageThumbnail> = slots
             .iter()
-            .map(|s| s.id)
-            .chain(unmanaged.iter().map(|id| Some(*id)))
+            .filter_map(|slot| {
+                let id = slot.id?;
+                let alt_text = slot
+                    .alt_text
+                    .clone()
+                    .or_else(|| on_page(id).map(|t| t.alt_text.clone()))
+                    .unwrap_or_default();
+                Some(GamePageThumbnail { id, alt_text })
+            })
+            .chain(unmanaged.iter().cloned())
             .collect();
-        if uploaded > 0 || want != order {
-            if dry_run {
-                info!("  [ORDER] Game page thumbnails - would put them in config order");
-            } else {
-                let ids: Vec<u64> = want.into_iter().flatten().collect();
-                client
-                    .order_game_page_thumbnails(universe_id, &language, &ids)
-                    .await?;
-                info!("  [ORDERED] Game page thumbnails - config order");
+        let changed = uploaded > 0 || page.as_ref().is_some_and(|page| *page != want);
+        match target {
+            Some(target) if changed && !self.dry_run => {
+                client.set_game_page(target.root_place, &want).await?;
+                info!("  [UPDATED] Game page - {} thumbnail(s)", want.len());
             }
+            _ if changed => info!(
+                "  [UPDATE] Game page - would show {} thumbnail(s)",
+                slots.len() + unmanaged.len()
+            ),
+            _ => info!("  [SKIP] Game page - no changes detected"),
         }
 
-        if !dry_run {
+        if !self.dry_run {
             state.thumbnails.game_page = slots
                 .iter()
                 .filter_map(|s| {
@@ -411,31 +459,20 @@ impl ThumbnailPlan {
                     })
                 })
                 .collect();
+            state.save(lock_dir, self.env.as_deref())?;
         }
 
-        for slot in &slots {
-            let rejected = page
-                .iter()
-                .flatten()
-                .any(|t| Some(t.id) == slot.id && t.state == "Rejected");
-            if rejected {
-                warn!(
-                    "Game page thumbnail '{}' was rejected by Roblox moderation and won't show. Replace the image.",
-                    slot.image
-                );
-            }
-        }
         if !unmanaged.is_empty() {
             warn!(
                 "{} game page thumbnail(s) rblxsync didn't upload stay after yours: {:?}. Delete them in the Creator Hub if you don't want them.",
                 unmanaged.len(),
-                unmanaged
+                unmanaged.iter().map(|t| t.id).collect::<Vec<_>>()
             );
         }
         info!(
-            "Game Page Thumbnails Summary: {} uploaded, {} deleted, {} unchanged",
+            "Game Page Thumbnails Summary: {} uploaded, {} removed, {} unchanged",
             uploaded,
-            deleted,
+            removed,
             slots.len() - uploaded
         );
         Ok(())
@@ -630,8 +667,9 @@ mod tests {
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-    const GAME: &str =
-        "/legacy-game-internationalization/v1/game-thumbnails/games/1/language-codes/en";
+    /// The root place's asset, which holds the icon and the game page.
+    const PLACE: &str = "/assets/v1/assets/9";
+    const ASSETS: &str = "/assets/v1/assets";
     const HOME: &str = "/thumbnail-personalization-api/v1/universes/1";
 
     fn client(server: &MockServer) -> RobloxClient {
@@ -659,7 +697,13 @@ mod tests {
         ))
         .unwrap()
     }
-
+    fn icon_config(assets_dir: &Path, icon: &str) -> RblxSyncConfig {
+        serde_yaml::from_str(&format!(
+            "assets_dir: {:?}\nuniverse:\n  id: 1\n  icon: {}\n",
+            assets_dir, icon
+        ))
+        .unwrap()
+    }
     fn lock<Id>(image: &str, id: Id, content: &str) -> ThumbnailState<Id> {
         ThumbnailState {
             image: image.to_string(),
@@ -711,27 +755,52 @@ mod tests {
             .collect()
     }
 
-    /// Source language `en`, and a listing whose `en` set is `media`. An `es`
-    /// set comes first, so reading the wrong language shows.
-    async fn mount_game_page(server: &MockServer, media: Value) {
+    /// A group's experience whose root place 9 holds `images` (`icon`,
+    /// `previews`). Uploading `a.png` makes image 11, anything else 22.
+    async fn mount_place(server: &MockServer, images: Value) {
         Mock::given(method("GET"))
-            .and(path("/v1/source-language/games/1"))
+            .and(path("/cloud/v2/universes/1"))
             .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({"name": "English", "languageCode": "en"})),
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"rootPlace": "universes/1/places/9", "group": "groups/7"}),
+                ),
             )
             .mount(server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/v1/game-thumbnails/games/1/images"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [
-                {"languageCode": "es", "mediaAssets": [{"mediaAssetId": "777", "state": "Approved"}]},
-                {"languageCode": "en", "mediaAssets": media},
-            ]})))
+            .and(path(PLACE))
+            .and(query_param("readMask", "icon,previews"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(images))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(ASSETS))
+            .respond_with(|req: &Request| {
+                let is_a = String::from_utf8_lossy(&req.body).contains("a-png");
+                let id = if is_a { "11" } else { "22" };
+                ResponseTemplate::new(200).set_body_json(
+                    json!({"path": "operations/1", "done": true, "response": {"assetId": id}}),
+                )
+            })
+            .mount(server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path(PLACE))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"path": "operations/2", "done": true, "response": {}})),
+            )
             .mount(server)
             .await;
     }
-
+    /// What each PATCH of the root place sent in its `request` part.
+    async fn place_patches(server: &MockServer) -> Vec<Value> {
+        bodies(server, "PATCH", PLACE)
+            .await
+            .iter()
+            .map(|body| json_body(multipart_field(body, "request").unwrap().as_bytes()))
+            .collect()
+    }
     async fn mount_home_page(server: &MockServer, thumbnails: Value, configs: Value) {
         Mock::given(method("GET"))
             .and(path(format!("{}/thumbnails", HOME)))
@@ -788,14 +857,13 @@ mod tests {
     }
 
     #[test]
-    fn validate_refuses_the_game_page_and_caps_the_home_page() {
+    fn validate_caps_both_pages() {
         let dir = assets(&[]);
-        let one = "  game_page:\n    - image: a.png\n";
-        let msg = validate(&config(dir.path(), one).thumbnails)
+        let eleven = "  game_page:\n".to_string() + &"    - image: a.png\n".repeat(11);
+        let msg = validate(&config(dir.path(), &eleven).thumbnails)
             .unwrap_err()
             .to_string();
-        assert!(msg.contains("game_page can't be synced"), "msg: {}", msg);
-
+        assert!(msg.contains("at most 10"), "msg: {}", msg);
         let six = "  home_page:\n".to_string() + &"    - image: a.png\n".repeat(6);
         let msg = validate(&config(dir.path(), &six).thumbnails)
             .unwrap_err()
@@ -809,116 +877,151 @@ mod tests {
         assert!(msg.contains("alt_text"), "msg: {}", msg);
     }
 
-    // New images go up in config order with their alt text. An upload the lock
-    // remembers but the page no longer shows (deleted in the Creator Hub) is
-    // uploaded again, not deleted.
+    // New images go up as the group's Open Use assets, and one call lists them
+    // in config order.
     #[tokio::test]
-    async fn game_page_uploads_new_images_then_orders_them() {
+    async fn game_page_uploads_new_images_in_config_order() {
         let server = MockServer::start().await;
-        mount_game_page(&server, json!([])).await;
-        Mock::given(method("POST"))
-            .and(path(format!("{}/image", GAME)))
-            .respond_with(|req: &Request| {
-                let id = if String::from_utf8_lossy(&req.body).contains("a-png") {
-                    "11"
-                } else {
-                    "22"
-                };
-                ResponseTemplate::new(200).set_body_json(json!({"mediaAssetId": id}))
-            })
-            .mount(&server)
-            .await;
-        for rest in ["alt-text", "images/order"] {
-            Mock::given(method("POST"))
-                .and(path(format!("{}/{}", GAME, rest)))
-                .respond_with(ResponseTemplate::new(200).set_body_string("\"\""))
-                .mount(&server)
-                .await;
-        }
-
+        mount_place(&server, json!({})).await;
         let dir = assets(&["a.png", "b.png"]);
         let config = config(
             dir.path(),
             "  game_page:\n    - image: a.png\n      alt_text: Lobby\n    - image: b.png\n",
         );
-        let mut state = SyncState::default();
-        state.thumbnails.game_page = vec![lock("a.png", 5, "a-png")];
-        let state = sync(&config, state, &server, false, dir.path())
+        let state = sync(&config, SyncState::default(), &server, false, dir.path())
             .await
             .unwrap();
-
-        let uploads = bodies(&server, "POST", &format!("{}/image", GAME)).await;
+        let uploads = bodies(&server, "POST", ASSETS).await;
         assert_eq!(uploads.len(), 2);
+        let request = json_body(multipart_field(&uploads[0], "request").unwrap().as_bytes());
         assert_eq!(
-            multipart_field(&uploads[0], "gameThumbnailRequest.files").as_deref(),
+            request["creationContext"],
+            json!({"creator": {"groupId": "7"}, "assetPrivacy": "openUse"})
+        );
+        assert_eq!(
+            multipart_field(&uploads[0], "fileContent").as_deref(),
             Some("a-png")
         );
-        let alt = bodies(&server, "POST", &format!("{}/alt-text", GAME)).await;
         assert_eq!(
-            json_body(&alt[0]),
-            json!({"thumbnailId": 11, "altText": "Lobby"})
+            place_patches(&server).await,
+            vec![json!({"assetId": 9, "previews": [
+                {"asset": "assets/11", "altText": "Lobby"},
+                {"asset": "assets/22"},
+            ]})]
         );
-        let order = bodies(&server, "POST", &format!("{}/images/order", GAME)).await;
-        assert_eq!(json_body(&order[0]), json!({"mediaAssetIds": [11, 22]}));
-        assert!(!writes(&server)
-            .await
-            .iter()
-            .any(|w| w.starts_with("DELETE")));
-
+        assert_eq!(
+            SyncState::load(dir.path(), None).unwrap().thumbnails,
+            state.thumbnails
+        );
         assert_eq!(
             state.thumbnails.game_page,
             vec![lock("a.png", 11, "a-png"), lock("b.png", 22, "b-png")]
         );
-        let saved = SyncState::load(dir.path(), None).unwrap();
-        assert_eq!(saved.thumbnails.game_page.len(), 2);
     }
-
-    // An unchanged image is kept, a dropped upload is deleted, and an image
-    // rblxsync didn't upload is left where it is.
+    // A dropped upload leaves the page, an image or video rblxsync didn't
+    // upload stays with its alt text, and one taken off in the Creator Hub
+    // goes back without a new upload.
     #[tokio::test]
-    async fn game_page_deletes_only_dropped_uploads() {
+    async fn game_page_replaces_only_its_own_images() {
         let server = MockServer::start().await;
-        mount_game_page(
+        mount_place(
             &server,
-            json!([
-                {"mediaAssetId": "11", "mediaAssetAltText": "Lobby", "state": "Approved"},
-                {"mediaAssetId": "33", "mediaAssetAltText": "", "state": "Approved"},
-                {"mediaAssetId": "99", "mediaAssetAltText": "", "state": "Approved"},
-            ]),
+            json!({"previews": [
+                {"asset": "assets/99", "altText": "Trailer"},
+                {"asset": "assets/33"},
+            ]}),
         )
         .await;
-        Mock::given(method("DELETE"))
-            .and(path(format!("{}/images/33", GAME)))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-            .mount(&server)
-            .await;
-
         let dir = assets(&["a.png"]);
-        let config = config(
-            dir.path(),
-            "  game_page:\n    - image: a.png\n      alt_text: Lobby\n",
-        );
+        let config = config(dir.path(), "  game_page:\n    - image: a.png\n");
         let mut state = SyncState::default();
         state.thumbnails.game_page =
             vec![lock("a.png", 11, "a-png"), lock("old.png", 33, "old-png")];
         let state = sync(&config, state, &server, false, dir.path())
             .await
             .unwrap();
-
+        assert_eq!(writes(&server).await, vec![format!("PATCH {}", PLACE)]);
         assert_eq!(
-            writes(&server).await,
-            vec![format!("DELETE {}/images/33", GAME)]
+            place_patches(&server).await,
+            vec![json!({"assetId": 9, "previews": [
+                {"asset": "assets/11"},
+                {"asset": "assets/99", "altText": "Trailer"},
+            ]})]
         );
         assert_eq!(state.thumbnails.game_page, vec![lock("a.png", 11, "a-png")]);
     }
-
+    // Alt text set in the Creator Hub isn't a change when the config has none.
+    #[tokio::test]
+    async fn game_page_already_in_place_is_left_alone() {
+        let server = MockServer::start().await;
+        mount_place(
+            &server,
+            json!({"previews": [{"asset": "assets/11/versions/1", "altText": "By hand"}]}),
+        )
+        .await;
+        let dir = assets(&["a.png"]);
+        let config = config(dir.path(), "  game_page:\n    - image: a.png\n");
+        let mut state = SyncState::default();
+        state.thumbnails.game_page = vec![lock("a.png", 11, "a-png")];
+        sync(&config, state, &server, false, dir.path())
+            .await
+            .unwrap();
+        assert!(writes(&server).await.is_empty());
+    }
+    // Uploaded once; after that the same file is only pointed at again, and
+    // only when Roblox shows another image.
+    #[tokio::test]
+    async fn icon_uploads_once_and_is_put_back_without_an_upload() {
+        let server = MockServer::start().await;
+        mount_place(&server, json!({"icon": "assets/5"})).await;
+        let dir = assets(&["a.png"]);
+        let config = icon_config(dir.path(), "a.png");
+        let state = sync(&config, SyncState::default(), &server, false, dir.path())
+            .await
+            .unwrap();
+        assert_eq!(state.thumbnails.icon, Some(lock("a.png", 11, "a-png")));
+        let set = json!({"assetId": 9, "icon": "assets/11"});
+        assert_eq!(place_patches(&server).await, vec![set.clone()]);
+        sync(&config, state.clone(), &server, false, dir.path())
+            .await
+            .unwrap();
+        assert_eq!(bodies(&server, "POST", ASSETS).await.len(), 1);
+        assert_eq!(place_patches(&server).await, vec![set.clone(), set]);
+        let settled = MockServer::start().await;
+        mount_place(&settled, json!({"icon": "assets/11"})).await;
+        sync(&config, state, &settled, false, dir.path())
+            .await
+            .unwrap();
+        assert!(writes(&settled).await.is_empty());
+    }
+    // The Assets API puts the reason in the metadata; the error is "Unknown".
+    #[tokio::test]
+    async fn a_refused_upload_says_why() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(ASSETS))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "path": "operations/1", "done": true,
+                "error": {"code": 2, "message": "Unknown"},
+                "metadata": {"errors": [{"error": {"message": "Image is too large"}}]},
+            })))
+            .mount(&server)
+            .await;
+        let image = (b"a-png".to_vec(), "a.png".to_string());
+        let msg = client(&server)
+            .upload_image("users/3", "a.png", image)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("Image is too large"), "msg: {}", msg);
+    }
     #[tokio::test]
     async fn game_page_cap_counts_images_rblxsync_did_not_upload() {
         let server = MockServer::start().await;
         let by_hand: Vec<Value> = (1..=8)
-            .map(|id| json!({"mediaAssetId": id.to_string(), "state": "Approved"}))
+            .map(|id| json!({"asset": format!("assets/{}", id)}))
             .collect();
-        mount_game_page(&server, json!(by_hand)).await;
+        mount_place(&server, json!({"previews": by_hand})).await;
 
         let dir = assets(&["a.png", "b.png", "c.png"]);
         let config = config(
@@ -1069,24 +1172,15 @@ mod tests {
     #[tokio::test]
     async fn dry_run_only_reads() {
         let server = MockServer::start().await;
-        mount_game_page(
-            &server,
-            json!([{"mediaAssetId": "33", "state": "Approved"}]),
-        )
-        .await;
+        mount_place(&server, json!({"previews": [{"asset": "assets/33"}]})).await;
         mount_home_page(&server, json!([]), json!([])).await;
-        for verb in ["POST", "DELETE"] {
-            Mock::given(method(verb))
-                .respond_with(ResponseTemplate::new(500))
-                .mount(&server)
-                .await;
-        }
 
         let dir = assets(&["a.png"]);
-        let config = config(
+        let mut config = config(
             dir.path(),
             "  game_page:\n    - image: a.png\n      alt_text: Lobby\n  home_page:\n    - image: a.png\n",
         );
+        config.universe.icon = Some("a.png".to_string());
         let mut state = SyncState::default();
         state.thumbnails.game_page = vec![lock("old.png", 33, "old-png")];
         let after = sync(&config, state.clone(), &server, true, dir.path())

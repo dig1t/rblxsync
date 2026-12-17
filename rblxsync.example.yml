@@ -5,6 +5,7 @@ universe:
   id: 123456789 # required: find it in your Creator Hub URL, or run print(game.GameId) in Studio
   name: "My Awesome Game" # name, description and max_players go on the starting place
   description: "Updated via rblxsync!"
+  icon: "game_icon.png" # the game's icon, a square image
   playable_devices: ["computer", "phone", "tablet"] # computer, phone, tablet, console, vr
   max_players: 50
   private_server_cost: "disabled" # "disabled" to turn them off, 0 for free, or a Robux price
@@ -37,6 +38,8 @@ places:
     ids: { dev: 1234567893 } # this place in the dev copy below
     name: "Arena" # the root place's name is the game's, so set that one in universe: instead
     server_size: 12 # most players in one server
+  - name: "Boss Room"
+    create: true # no place_id yet: `run` makes the place and writes its id here
 
 # A dev copy of the game: `rblxsync run --env dev` syncs the entries above to
 # it. Each entry keeps its id there under `ids: { dev: ... }`, which rblxsync
@@ -51,6 +54,9 @@ environments:
     name_prefix: "[dev] " # "Arena" is "[dev] Arena" in the dev copy
 
 thumbnails:
+  game_page: # the images at the top of the game's page, in order, up to 10
+    - image: "thumbnails/lobby.png"
+      alt_text: "Players waiting in the lobby"
   home_page: # home page tiles, up to 5; two or more turn on personalization
     - image: "thumbnails/home_a.png"
     - image: "thumbnails/home_b.png"

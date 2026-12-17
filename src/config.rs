@@ -163,6 +163,9 @@ pub struct UniverseConfig {
     pub id: u64,
     pub name: Option<String>,
     pub description: Option<String>,
+    /// Square image file for the experience icon, relative to `assets_dir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// Ignored: Roblox lets a genre change only once every 3 months, so it's
     /// set in the Creator Hub. Parsed only so `validate` can warn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,6 +246,10 @@ pub struct PlaceConfig {
     pub file_path: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub publish: bool,
+    /// Lets `run` add this place to a universe it has no id in. Opt-in, since
+    /// Roblox can't delete a place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create: bool,
 }
 
 impl PlaceConfig {
@@ -450,6 +457,17 @@ impl RblxSyncConfig {
         }
         resolved.env = Some(env.to_string());
         Ok(resolved)
+    }
+
+    /// A place's name as the config file has it: without the `name_prefix`
+    /// [`resolve`](Self::resolve) put in front.
+    pub fn name_in_file<'a>(&self, name: &'a str) -> &'a str {
+        (self.env.as_ref())
+            .and_then(|env| self.environments.get(env))
+            .and_then(|overlay| overlay.get("name_prefix"))
+            .and_then(Value::as_str)
+            .and_then(|prefix| name.strip_prefix(prefix))
+            .unwrap_or(name)
     }
 }
 

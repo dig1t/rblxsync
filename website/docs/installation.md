@@ -61,7 +61,7 @@ An API key is a password that lets rblxsync talk to Roblox for you.
 
 1. Go to [create.roblox.com/dashboard/credentials](https://create.roblox.com/dashboard/credentials)
 2. Click **Create API Key**
-3. Give it access to your experience and add these API systems: `game-pass` (read, write), `developer-product` (read, write), `legacy-universe.badge` (write, manage-and-spend-robux), `legacy-badge` (manage), `universe` (write), `universe.place` (write), and `universe-places` (write). Home page thumbnails also need `universe.thumbnail` (read, write)
+3. Give it access to your experience and add these API systems: `game-pass` (read, write), `developer-product` (read, write), `legacy-universe.badge` (write, manage-and-spend-robux), `legacy-badge` (manage), `universe` (write), `universe.place` (write), and `universe-places` (write). Home page thumbnails also need `universe.thumbnail` (read, write), and the game's icon and game page thumbnails need `asset` (read, write)
 4. Under IP access, put `0.0.0.0/0` if you're not sure what your IP is
 5. Save it and copy the key
 
