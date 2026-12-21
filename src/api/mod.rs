@@ -482,14 +482,16 @@ impl RobloxClient {
     /// Free badges the universe can still create today (UTC), from
     /// `GET badges.roblox.com/v1/universes/{universe_id}/free-badges-quota`.
     /// The body is a bare integer and the endpoint needs no auth. Past the
-    /// quota, each new badge costs Robux.
+    /// quota, each new badge costs Robux. Sent without the API key: with one
+    /// that lacks legacy badge scopes the endpoint answers 403 "Scope not
+    /// authorized".
     pub async fn get_free_badges_quota(&self, universe_id: u64) -> Result<u64> {
         let url = format!(
             "{}/v1/universes/{}/free-badges-quota",
             self.badges_base_url, universe_id
         );
         log::debug!("Reading free badge quota at: {}", url);
-        self.execute(self.request(Method::GET, &url))
+        self.execute(self.client.get(&url))
             .await
             .context("Failed to read the free badge quota")
     }
